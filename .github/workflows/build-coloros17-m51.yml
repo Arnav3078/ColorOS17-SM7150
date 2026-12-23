@@ -102,6 +102,8 @@ jobs:
         with:
           path: tools_bin
           key: tools-bin-${{ runner.os }}-${{ hashFiles('scripts/00_setup_tools.sh') }}
+          restore-keys: |
+            tools-bin-${{ runner.os }}-
 
       - name: Setup build tools
         env:

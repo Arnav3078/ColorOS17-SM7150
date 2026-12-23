@@ -18,13 +18,15 @@ echo "==> Installing gdown..."
 python3 -m pip install --break-system-packages -q gdown requests || \
   python3 -m pip install -q gdown requests
 
-# Fetch AOSP mkbootimg / unpack_bootimg (pure Python, always matches header v2)
-if [ ! -x "$TOOLS_BIN/mkbootimg" ] || [ ! -x "$TOOLS_BIN/unpack_bootimg" ]; then
-  echo "==> Fetching mkbootimg & unpack_bootimg..."
+# Fetch AOSP mkbootimg / unpack_bootimg + gki package (required by mkbootimg.py)
+if [ ! -x "$TOOLS_BIN/mkbootimg" ] || [ ! -x "$TOOLS_BIN/unpack_bootimg" ] || [ ! -f "$TOOLS_BIN/gki/generate_gki_certificate.py" ]; then
+  echo "==> Fetching mkbootimg, unpack_bootimg, and gki module..."
   MKBOOT_TMP="$(mktemp -d)"
   git clone --depth=1 -b lineage-22.2 https://github.com/LineageOS/android_system_tools_mkbootimg.git "$MKBOOT_TMP/mkbootimg"
   cp -a "$MKBOOT_TMP/mkbootimg/mkbootimg.py" "$TOOLS_BIN/mkbootimg"
   cp -a "$MKBOOT_TMP/mkbootimg/unpack_bootimg.py" "$TOOLS_BIN/unpack_bootimg"
+  rm -rf "$TOOLS_BIN/gki"
+  cp -a "$MKBOOT_TMP/mkbootimg/gki" "$TOOLS_BIN/gki"
   chmod +x "$TOOLS_BIN/mkbootimg" "$TOOLS_BIN/unpack_bootimg"
   rm -rf "$MKBOOT_TMP"
 fi
