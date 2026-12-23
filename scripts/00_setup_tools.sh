@@ -32,6 +32,11 @@ fi
 # Build or locate lpmake (required for unsparse_super_empty.img)
 if ! command -v lpmake >/dev/null 2>&1 && [ ! -x "$TOOLS_BIN/lpmake" ]; then
   echo "==> Building lpmake from nmeum/android-tools..."
+  # nmeum/android-tools runs git am during CMake configure
+  if ! git config --global user.email >/dev/null 2>&1; then
+    git config --global user.name "github-actions[bot]"
+    git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+  fi
   AT_TMP="$(mktemp -d)"
   git clone --depth=1 --recurse-submodules --shallow-submodules \
     https://github.com/nmeum/android-tools.git "$AT_TMP/android-tools"

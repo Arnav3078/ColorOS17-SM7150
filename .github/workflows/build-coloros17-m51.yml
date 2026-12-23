@@ -96,6 +96,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Cache build tools
+        uses: actions/cache@v4
+        with:
+          path: tools_bin
+          key: tools-bin-${{ runner.os }}-${{ hashFiles('scripts/00_setup_tools.sh') }}
+
       - name: Setup build tools
         env:
           TOOLS_BIN: ${{ github.workspace }}/tools_bin
