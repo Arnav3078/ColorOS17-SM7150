@@ -99,6 +99,30 @@ for p in vendor odm; do
   extract_fs_to_dir "$BASE_RAW/${p}.img" "$ROOTFS_DIR/$p"
   rm -f "$BASE_RAW/${p}.img"
 done
+echo "==> Extracting M51 LineageOS 23.2 netbpfload (4.14 kver_override compatible)..."
+extract_zip_part_to_raw "$BASE_ZIP" "system" "$BASE_RAW"
+extract_fs_to_dir "$BASE_RAW/system.img" "$BASE_RAW/los_system"
+rm -f "$BASE_RAW/system.img"
+LOS_TETHER_APEX="$(find "$BASE_RAW/los_system" -name "com.android.tethering*.apex" 2>/dev/null | head -n1 || true)"
+if [ -n "$LOS_TETHER_APEX" ] && [ -f "$LOS_TETHER_APEX" ]; then
+  LOS_APEX_TMP="$(mktemp -d)"
+  sudo unzip -oq "$LOS_TETHER_APEX" apex_payload.img -d "$LOS_APEX_TMP" || true
+  if [ -f "$LOS_APEX_TMP/apex_payload.img" ]; then
+    LOS_APEX_MNT="$(mktemp -d)"
+    if sudo mount -o ro,loop "$LOS_APEX_TMP/apex_payload.img" "$LOS_APEX_MNT" 2>/dev/null; then
+      if [ -f "$LOS_APEX_MNT/bin/netbpfload" ]; then
+        sudo cp -a "$LOS_APEX_MNT/bin/netbpfload" "$WORK_DIR/meta/los_netbpfload"
+        sudo chmod 755 "$WORK_DIR/meta/los_netbpfload"
+        echo "    Extracted LineageOS 23.2 netbpfload -> meta/los_netbpfload"
+      fi
+      sudo umount "$LOS_APEX_MNT"
+    fi
+    rmdir "$LOS_APEX_MNT"
+  fi
+  sudo rm -rf "$LOS_APEX_TMP"
+fi
+sudo rm -rf "$BASE_RAW/los_system"
+
 unzip -oq "$BASE_ZIP" "boot.img" -d "$WORK_DIR/meta"
 mv -f "$WORK_DIR/meta/boot.img" "$WORK_DIR/meta/base_boot.img"
 

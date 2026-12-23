@@ -252,6 +252,70 @@ if [ -f "$DEFAULTS_SH" ]; then
   echo "    Updated show_fingerprint_when_screen_off=0 in s10p_defaults.sh (side capacitive FP)"
 fi
 
+
+echo "==> [6.5/7] Patching netbpfload for Linux 4.14.357 LostPrime kernel..."
+NETBPF_RC="$ROOTFS/system/system/etc/init/netbpfload.rc"
+M51_BPF_SH="$ROOTFS/system/system/etc/m51_bpfload.sh"
+M51_NETBPF_BIN="$ROOTFS/system/system/bin/netbpfload_m51"
+
+if [ -f "$WORK_DIR/meta/los_netbpfload" ]; then
+  sudo cp -a "$WORK_DIR/meta/los_netbpfload" "$M51_NETBPF_BIN"
+  sudo chown 0:2000 "$M51_NETBPF_BIN"
+  sudo chmod 755 "$M51_NETBPF_BIN"
+  if command -v chcon >/dev/null 2>&1; then
+    sudo chcon --reference="$ROOTFS/system/system/bin/bpfloader" "$M51_NETBPF_BIN" 2>/dev/null ||       sudo chcon u:object_r:bpfloader_exec:s0 "$M51_NETBPF_BIN" 2>/dev/null || true
+  fi
+  echo "    Installed /system/bin/netbpfload_m51 from LineageOS 23.2"
+fi
+
+sudo tee "$M51_BPF_SH" >/dev/null << 'BPFEOF'
+#!/system/bin/sh
+# ColorOS 17 M51 (Linux 4.14.357): avoid Android 17 netbpfload kver>=4.19 fatal reboot
+if [ -x /system/bin/netbpfload_m51 ]; then
+  /system/bin/netbpfload_m51
+  rc=$?
+  log -t m51_bpf "netbpfload_m51 exited with rc=$rc"
+fi
+if [ "$(getprop bpf.progs_loaded)" != "1" ] && [ -x /system/bin/bpfloader ]; then
+  /system/bin/bpfloader
+  rc2=$?
+  log -t m51_bpf "fallback bpfloader exited with rc=$rc2"
+fi
+setprop bpf.progs_loaded 1
+exit 0
+BPFEOF
+sudo chown 0:0 "$M51_BPF_SH"
+sudo chmod 755 "$M51_BPF_SH"
+if command -v chcon >/dev/null 2>&1; then
+  sudo chcon u:object_r:system_file:s0 "$M51_BPF_SH" 2>/dev/null || true
+fi
+
+if [ -f "$NETBPF_RC" ]; then
+  sudo tee "$NETBPF_RC" >/dev/null << 'RCEOF'
+# Patched for Galaxy M51 (SM7150 / LostPrime 4.14.357)
+# Prevents ColorOS 17 apex netbpfload (requires 4.19+) from triggering reboot,bpfloader-failed
+on load-bpf-programs
+    write /proc/sys/kernel/kptr_restrict 1
+    exec - root root -- /system/bin/sh /system/etc/m51_bpfload.sh
+    setprop bpf.progs_loaded 1
+    write /proc/sys/kernel/kptr_restrict 2
+    exec_start netd1shot
+    start netd
+
+service bpfloader /system/bin/sh /system/etc/m51_bpfload.sh
+    disabled
+    user root
+    oneshot
+    updatable
+RCEOF
+  sudo chown 0:0 "$NETBPF_RC"
+  sudo chmod 644 "$NETBPF_RC"
+  if command -v chcon >/dev/null 2>&1; then
+    sudo chcon u:object_r:system_file:s0 "$NETBPF_RC" 2>/dev/null || true
+  fi
+  echo "    Patched /system/etc/init/netbpfload.rc"
+fi
+
 echo "==> [7/7] Verifying zygote64 & key anti-bootloop properties..."
 if sudo grep -q "^ro.zygote=zygote64_32" "$VEND_PROP"; then
   echo "ERROR: vendor/build.prop still has zygote64_32!" >&2
