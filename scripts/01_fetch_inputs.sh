@@ -22,12 +22,12 @@ FW_DIR="$DL_DIR/m51_firmwares"
 echo "==> [1/4] Fetching ColorOS 17 A51 donor zip..."
 if [ -n "$DONOR_URL" ]; then
   if [[ "$DONOR_URL" == *"drive.google.com"* ]]; then
-    python3 -m gdown --fuzzy "$DONOR_URL" -O "$DONOR_ZIP"
+    python3 -m gdown -O "$DONOR_ZIP" --retries 3 "$DONOR_URL"
   else
     curl -fSL --retry 3 --retry-delay 5 -o "$DONOR_ZIP" "$DONOR_URL"
   fi
 else
-  python3 -m gdown --id "$DEFAULT_DONOR_GDRIVE_ID" -O "$DONOR_ZIP"
+  python3 -m gdown -O "$DONOR_ZIP" --retries 3 "$DEFAULT_DONOR_GDRIVE_ID"
 fi
 [ -s "$DONOR_ZIP" ] || { echo "ERROR: Donor zip empty/missing!" >&2; exit 1; }
 unzip -tqq "$DONOR_ZIP" >/dev/null || { echo "ERROR: Donor zip corrupted!" >&2; exit 1; }
