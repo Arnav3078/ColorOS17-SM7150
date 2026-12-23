@@ -8,7 +8,7 @@ DL_DIR="${DL_DIR:-$ROOT_DIR/downloads}"
 mkdir -p "$DL_DIR"
 
 DONOR_URL="${DONOR_URL:-}"
-BASE_URL="${BASE_URL:-$DEFAULT_BASE_URL}"
+BASE_URL="${BASE_URL:-}"
 KERNEL_VARIANT="${KERNEL_VARIANT:-ksu}"
 KERNEL_TAG="${KERNEL_TAG:-latest}"
 INCLUDE_VBMETA="${INCLUDE_VBMETA:-true}"
@@ -34,9 +34,23 @@ unzip -tqq "$DONOR_ZIP" >/dev/null || { echo "ERROR: Donor zip corrupted!" >&2; 
 ls -lh "$DONOR_ZIP"
 
 echo "==> [2/4] Fetching M51 Qualcomm base ROM (LineageOS 23.2 / Android 16 QPR2)..."
-curl -fSL --retry 3 --retry-delay 5 -o "$BASE_ZIP" "$BASE_URL"
+VERIFY_BASE_SHA=false
+if [ -n "$BASE_URL" ]; then
+  if [[ "$BASE_URL" == *"drive.google.com"* ]]; then
+    python3 -m gdown -O "$BASE_ZIP" --retries 3 "$BASE_URL"
+  else
+    curl -fSL --retry 3 --retry-delay 5 -o "$BASE_ZIP" "$BASE_URL"
+  fi
+else
+  VERIFY_BASE_SHA=true
+  echo "    Trying fast Google Drive mirror (${DEFAULT_BASE_GDRIVE_ID})..."
+  if ! python3 -m gdown -O "$BASE_ZIP" --retries 3 "$DEFAULT_BASE_GDRIVE_ID"; then
+    echo "    WARN: Google Drive mirror failed; falling back to SourceForge..."
+    curl -fSL --retry 3 --retry-delay 5 -o "$BASE_ZIP" "$DEFAULT_BASE_URL"
+  fi
+fi
 [ -s "$BASE_ZIP" ] || { echo "ERROR: Base M51 zip empty/missing!" >&2; exit 1; }
-if [ "$BASE_URL" = "$DEFAULT_BASE_URL" ]; then
+if [ "$VERIFY_BASE_SHA" = "true" ] || [ "$BASE_URL" = "$DEFAULT_BASE_URL" ]; then
   GOT_SHA="$(sha256sum "$BASE_ZIP" | awk '{print $1}')"
   if [ "$GOT_SHA" != "$DEFAULT_BASE_SHA256" ]; then
     echo "ERROR: Base zip SHA256 mismatch! got=$GOT_SHA expected=$DEFAULT_BASE_SHA256" >&2

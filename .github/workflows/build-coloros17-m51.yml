@@ -96,8 +96,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Cache build tools
-        uses: actions/cache@v4
+      - name: Restore cached build tools
+        id: cache-tools
+        uses: actions/cache/restore@v4
         with:
           path: tools_bin
           key: tools-bin-${{ runner.os }}-${{ hashFiles('scripts/00_setup_tools.sh') }}
@@ -106,6 +107,13 @@ jobs:
         env:
           TOOLS_BIN: ${{ github.workspace }}/tools_bin
         run: ./scripts/00_setup_tools.sh
+
+      - name: Save build tools cache
+        if: steps.cache-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: tools_bin
+          key: ${{ steps.cache-tools.outputs.cache-primary-key }}
 
       - name: Fetch donor, M51 base, LostPrime kernel, and optional firmware
         env:
