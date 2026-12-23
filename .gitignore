@@ -1,0 +1,12 @@
+work/
+downloads/
+out/
+tools_bin/
+*.img
+*.zip
+*.tar
+*.dat
+*.br
+__pycache__/
+*.pyc
+.env
