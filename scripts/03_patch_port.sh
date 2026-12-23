@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT_DIR/config/m51.env"
+
+WORK_DIR="${WORK_DIR:-$ROOT_DIR/work}"
+ROOTFS="$WORK_DIR/rootfs"
+SELINUX_MODE="${SELINUX_MODE:-permissive}"
+ENABLE_ADB_DEBUG="${ENABLE_ADB_DEBUG:-true}"
+
+set_prop_file() {
+  local prop_file="$1"
+  local patch_file="$2"
+  [ -f "$prop_file" ] || { echo "WARN: Missing prop file $prop_file" >&2; return 0; }
+  echo "    Applying $(basename "$patch_file") -> ${prop_file#$ROOTFS}"
+  sudo python3 - "$prop_file" "$patch_file" << 'PY'
+import sys
+
+target_path, patch_path = sys.argv[1], sys.argv[2]
+with open(target_path, "r", encoding="utf-8", errors="ignore") as f:
+    lines = f.read().splitlines()
+
+updates = {}
+order = []
+with open(patch_path, "r", encoding="utf-8") as f:
+    for raw in f:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k not in updates:
+            order.append(k)
+        updates[k] = v
+
+seen = set()
+new_lines = []
+for line in lines:
+    stripped = line.strip()
+    if stripped and not stripped.startswith("#") and "=" in stripped:
+        k = stripped.split("=", 1)[0].strip()
+        if k in updates:
+            if k not in seen:
+                new_lines.append(f"{k}={updates[k]}")
+                seen.add(k)
+            continue
+    new_lines.append(line)
+
+missing = [k for k in order if k not in seen]
+if missing:
+    new_lines.append("")
+    new_lines.append("# ColorOS 17 SM7150 (Galaxy M51) overrides")
+    for k in missing:
+        new_lines.append(f"{k}={updates[k]}")
+
+with open(target_path, "w", encoding="utf-8", newline="\n") as f:
+    f.write("\n".join(new_lines) + "\n")
+PY
+}
+
+set_single_prop() {
+  local prop_file="$1"
+  local key="$2"
+  local val="$3"
+  local tmp
+  tmp="$(mktemp)"
+  echo "${key}=${val}" > "$tmp"
+  set_prop_file "$prop_file" "$tmp"
+  rm -f "$tmp"
+}
+
+echo "==> [1/7] Applying M51 Qualcomm build.prop overrides..."
+SYS_PROP="$ROOTFS/system/system/build.prop"
+SYSEXT_PROP="$ROOTFS/system_ext/etc/build.prop"
+PROD_PROP="$ROOTFS/product/etc/build.prop"
+VEND_PROP="$ROOTFS/vendor/build.prop"
+
+set_prop_file "$SYS_PROP" "$ROOT_DIR/patches/props/system.prop"
+set_prop_file "$SYSEXT_PROP" "$ROOT_DIR/patches/props/system_ext.prop"
+set_prop_file "$PROD_PROP" "$ROOT_DIR/patches/props/product.prop"
+set_prop_file "$VEND_PROP" "$ROOT_DIR/patches/props/vendor.prop"
+
+if [ "$ENABLE_ADB_DEBUG" = "true" ]; then
+  echo "    Enabling bringup ADB debugging (ro.adb.secure=0, mtp,adb)..."
+  set_single_prop "$SYS_PROP" "ro.adb.secure" "0"
+  set_single_prop "$SYS_PROP" "persist.sys.usb.config" "mtp,adb"
+  set_single_prop "$VEND_PROP" "ro.adb.secure" "0"
+  set_single_prop "$VEND_PROP" "persist.sys.usb.config" "mtp,adb"
+else
+  set_single_prop "$SYS_PROP" "ro.adb.secure" "1"
+  set_single_prop "$SYS_PROP" "persist.sys.usb.config" "mtp"
+fi
+
+echo "==> [2/7] Removing conflicting Exynos/S10+ overlays..."
+if [ -d "$ROOTFS/product/overlay" ]; then
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    line="$(echo "$line" | xargs)"
+    [ -z "$line" ] && continue
+    if [ -e "$ROOTFS/product/overlay/$line" ]; then
+      echo "    Removing /product/overlay/$line"
+      sudo rm -rf "$ROOTFS/product/overlay/$line"
+    fi
+  done < "$ROOT_DIR/patches/overlays_remove.txt"
+fi
+
+echo "==> [3/7] Patching vendor fstab(s) for EROFS + logical system_ext + AVB disabled..."
+sudo python3 - "$ROOTFS/vendor/etc" << 'PY'
+import glob, os, re, sys
+
+etc_dir = sys.argv[1]
+fstabs = sorted(glob.glob(os.path.join(etc_dir, "fstab.*")))
+if not fstabs:
+    print(f"ERROR: No fstab.* found in {etc_dir}", file=sys.stderr)
+    sys.exit(1)
+
+logical_parts = ["system", "system_ext", "product", "vendor", "odm"]
+
+for path in fstabs:
+    if path.endswith(".postinstall"):
+        continue
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        lines = f.read().splitlines()
+
+    changed = False
+    out = []
+    has_erofs = set()
+    has_logical = set()
+
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#"):
+            cols = re.split(r"\s+", s)
+            if len(cols) >= 5 and cols[0] in logical_parts and "logical" in cols[4]:
+                part, mnt, fstype, flags, mgr = cols[0], cols[1], cols[2], cols[3], cols[4]
+                has_logical.add(part)
+                mgr_parts = [
+                    p for p in mgr.split(",")
+                    if p and not p.startswith("avb=") and p != "avb" and not p.startswith("avb_keys=")
+                ]
+                new_mgr = ",".join(mgr_parts)
+                if new_mgr != mgr:
+                    line = f"{part}\t{mnt}\t{fstype}\t{flags}\t{new_mgr}"
+                    changed = True
+                if fstype == "erofs":
+                    has_erofs.add(part)
+                out.append(line)
+                if fstype == "ext4" and part not in has_erofs:
+                    out.append(f"{part}\t{mnt}\terofs\tro\t{new_mgr}")
+                    has_erofs.add(part)
+                    changed = True
+                continue
+        out.append(line)
+
+    dedup = []
+    seen_erofs = set()
+    for line in out:
+        s = line.strip()
+        if s and not s.startswith("#"):
+            cols = re.split(r"\s+", s)
+            if len(cols) >= 5 and cols[0] in logical_parts and cols[2] == "erofs":
+                if cols[0] in seen_erofs:
+                    continue
+                seen_erofs.add(cols[0])
+        dedup.append(line)
+
+    if changed:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(dedup) + "\n")
+        print(f"    Patched {path} (logical={sorted(has_logical)}, erofs={sorted(seen_erofs)})")
+    else:
+        print(f"    Unchanged {path}")
+PY
+
+echo "==> [4/7] Checking vendor/etc/ueventd.rc and Qualcomm device nodes..."
+if [ ! -f "$ROOTFS/vendor/etc/ueventd.rc" ] && [ -f "$ROOTFS/vendor/ueventd.rc" ]; then
+  sudo cp -a "$ROOTFS/vendor/ueventd.rc" "$ROOTFS/vendor/etc/ueventd.rc"
+  echo "    Copied /vendor/ueventd.rc -> /vendor/etc/ueventd.rc"
+fi
+SYS_UEVENTD="$ROOTFS/system/system/etc/ueventd.rc"
+if [ -f "$SYS_UEVENTD" ]; then
+  if ! sudo grep -q "/dev/kgsl-3d0" "$SYS_UEVENTD"; then
+    echo "    Adding Qualcomm core device node permissions to /system/etc/ueventd.rc..."
+    sudo tee -a "$SYS_UEVENTD" >/dev/null << 'UEOF'
+
+# Qualcomm SM7150 Core Hardware Nodes (ColorOS 17 M51 port)
+/dev/kgsl                 0666   system     system
+/dev/kgsl-3d0             0666   system     graphics
+/dev/ion                  0664   system     system
+/dev/qseecom              0660   system     drmrpc
+/dev/adsprpc-smd          0664   system     system
+/dev/adsprpc-smd-secure   0664   system     system
+/dev/msm_rotator          0660   system     graphics
+/dev/hw_random            0660   system     system
+/dev/media*               0660   system     camera
+/dev/v4l-subdev*          0660   system     camera
+/dev/video*               0660   system     camera
+UEOF
+  fi
+fi
+
+echo "==> [5/7] Checking SELinux policy version compatibility..."
+VENDOR_SE_VER_FILE="$ROOTFS/vendor/etc/selinux/plat_sepolicy_vers.txt"
+if [ -f "$VENDOR_SE_VER_FILE" ]; then
+  VENDOR_SE_VER="$(head -n 1 "$VENDOR_SE_VER_FILE" | tr -d '[:space:]')"
+  echo "    M51 vendor plat_sepolicy_vers = $VENDOR_SE_VER"
+  for part_map in \
+    "$ROOTFS/system/system/etc/selinux/mapping" \
+    "$ROOTFS/system_ext/etc/selinux/mapping" \
+    "$ROOTFS/product/etc/selinux/mapping"; do
+    if [ -d "$part_map" ]; then
+      if [ -f "$part_map/${VENDOR_SE_VER}.cil" ]; then
+        echo "    OK: Found mapping ${part_map#$ROOTFS}/${VENDOR_SE_VER}.cil"
+      else
+        echo "    WARN: Missing ${part_map#$ROOTFS}/${VENDOR_SE_VER}.cil (available: $(ls "$part_map" | tr '\n' ' '))"
+      fi
+    fi
+  done
+else
+  echo "    WARN: vendor/etc/selinux/plat_sepolicy_vers.txt not found!"
+fi
+
+PLAT_FC="$ROOTFS/system/system/etc/selinux/plat_file_contexts"
+if [ -f "$PLAT_FC" ] && ! sudo grep -q "/dev/kgsl-3d0" "$PLAT_FC"; then
+  echo "    Adding GPU & ION contexts to plat_file_contexts..."
+  sudo tee -a "$PLAT_FC" >/dev/null << 'FCEOF'
+/dev/kgsl-3d0            u:object_r:gpu_device:s0
+/dev/kgsl                u:object_r:gpu_device:s0
+/dev/kgsl-[0-9a-z]*      u:object_r:gpu_device:s0
+/dev/ion                 u:object_r:ion_device:s0
+/dev/genlock             u:object_r:gpu_device:s0
+FCEOF
+fi
+
+if [ "$SELINUX_MODE" = "permissive" ]; then
+  SYSEXT_CIL="$ROOTFS/system_ext/etc/selinux/system_ext_sepolicy.cil"
+  if [ -f "$SYSEXT_CIL" ] && ! sudo grep -q "(allow init kernel (security (setenforce)))" "$SYSEXT_CIL"; then
+    sudo tee -a "$SYSEXT_CIL" >/dev/null < "$ROOT_DIR/patches/selinux/m51_sepolicy_additions.cil"
+    echo "    Added setenforce allow rule to system_ext_sepolicy.cil"
+  fi
+else
+  echo "    SELINUX_MODE=enforcing: removing co17/s10p permissive early-init scripts..."
+  sudo rm -f "$ROOTFS/system/system/etc/init/co17_selinux.rc" \
+             "$ROOTFS/system/system/etc/init/s10p_selinux.rc"
+fi
+
+echo "==> [6/7] Adapting A51/S10p scripts for M51..."
+DEFAULTS_SH="$ROOTFS/system/system/etc/s10p_defaults.sh"
+if [ -f "$DEFAULTS_SH" ]; then
+  sudo sed -i 's/put secure show_fingerprint_when_screen_off 1/put secure show_fingerprint_when_screen_off 0/' "$DEFAULTS_SH"
+  echo "    Updated show_fingerprint_when_screen_off=0 in s10p_defaults.sh (side capacitive FP)"
+fi
+
+echo "==> [7/7] Verifying zygote64 & key anti-bootloop properties..."
+if sudo grep -q "^ro.zygote=zygote64_32" "$VEND_PROP"; then
+  echo "ERROR: vendor/build.prop still has zygote64_32!" >&2
+  exit 1
+fi
+echo "    vendor ro.zygote = $(sudo grep '^ro.zygote=' "$VEND_PROP" | head -n1)"
+echo "    system abilist   = $(sudo grep '^ro.system.product.cpu.abilist=' "$SYS_PROP" | head -n1)"
+echo "    sysext fp aidl   = $(sudo grep '^vendor.fingerprint.aidl.support=' "$SYSEXT_PROP" | head -n1)"
+echo "    product bpf kver = $(sudo grep '^ro.bpf.kver_override=' "$PROD_PROP" | head -n1)"
+echo "==> Patching complete!"
