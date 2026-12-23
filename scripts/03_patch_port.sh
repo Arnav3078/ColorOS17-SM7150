@@ -271,16 +271,23 @@ fi
 sudo tee "$M51_BPF_SH" >/dev/null << 'BPFEOF'
 #!/system/bin/sh
 # ColorOS 17 M51 (Linux 4.14.357): avoid Android 17 netbpfload kver>=4.19 fatal reboot
+mkdir -p /cache/cos17 2>/dev/null || true
+BPF_LOG=/cache/cos17/bpf.log
+echo "=== m51_bpfload start $(date) kver=$(uname -r) ===" >> "$BPF_LOG"
 if [ -x /system/bin/netbpfload_m51 ]; then
-  /system/bin/netbpfload_m51
+  /system/bin/netbpfload_m51 >> "$BPF_LOG" 2>&1
   rc=$?
+  echo "netbpfload_m51 rc=$rc" >> "$BPF_LOG"
   log -t m51_bpf "netbpfload_m51 exited with rc=$rc"
 fi
 if [ "$(getprop bpf.progs_loaded)" != "1" ] && [ -x /system/bin/bpfloader ]; then
-  /system/bin/bpfloader
+  /system/bin/bpfloader >> "$BPF_LOG" 2>&1
   rc2=$?
+  echo "fallback bpfloader rc=$rc2" >> "$BPF_LOG"
   log -t m51_bpf "fallback bpfloader exited with rc=$rc2"
 fi
+echo "bpf.progs_loaded=$(getprop bpf.progs_loaded)" >> "$BPF_LOG"
+ls -la /sys/fs/bpf/ /sys/fs/bpf/netd_shared/ >> "$BPF_LOG" 2>&1 || true
 setprop bpf.progs_loaded 1
 exit 0
 BPFEOF
@@ -320,6 +327,35 @@ if [ -f "$NETD_RC" ]; then
   echo "    Disabled netd1shot reboot_on_failure in /system/etc/init/netd.rc"
 fi
 
+
+
+echo "==> [6.8/7] Adding /cache/cos17/boot.log capture & softening lmkd critical flag for bringup..."
+BOOTLOG_RC="$ROOTFS/system/system/etc/init/m51_bootlog.rc"
+sudo tee "$BOOTLOG_RC" >/dev/null << 'BLEOF'
+# Capture full boot logcat to unencrypted /cache (readable in TWRP even if /data is encrypted)
+on post-fs-data
+    mkdir /cache/cos17 0770 root root
+    start m51_bootlog
+
+service m51_bootlog /system/bin/logcat -b all -v threadtime -f /cache/cos17/boot.log
+    class core
+    user root
+    group root log system
+    seclabel u:r:shell:s0
+    oneshot
+    disabled
+BLEOF
+sudo chown 0:0 "$BOOTLOG_RC"
+sudo chmod 644 "$BOOTLOG_RC"
+if command -v chcon >/dev/null 2>&1; then
+  sudo chcon u:object_r:system_file:s0 "$BOOTLOG_RC" 2>/dev/null || true
+fi
+
+LMKD_RC="$ROOTFS/system/system/etc/init/lmkd.rc"
+if [ -f "$LMKD_RC" ]; then
+  sudo sed -i '/^[[:space:]]*critical$/d' "$LMKD_RC"
+  echo "    Removed 'critical' from /system/etc/init/lmkd.rc (prevents reboot-to-bootloader on bringup)"
+fi
 
 echo "==> [7/7] Verifying zygote64 & key anti-bootloop properties..."
 if sudo grep -q "^ro.zygote=zygote64_32" "$VEND_PROP"; then
