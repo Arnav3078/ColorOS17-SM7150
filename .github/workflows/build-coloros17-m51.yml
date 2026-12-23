@@ -1,0 +1,159 @@
+name: Build ColorOS 17 for Galaxy M51
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_tag:
+        description: "Output version tag"
+        required: true
+        default: "v1.0-Beta"
+        type: string
+      kernel_variant:
+        description: "kurtnettle LostPrime kernel variant"
+        required: true
+        default: "ksu"
+        type: choice
+        options:
+          - "ksu"
+          - "non-ksu"
+      kernel_tag:
+        description: "LostPrime release tag ('latest' or e.g. 20261216-210138)"
+        required: true
+        default: "latest"
+        type: string
+      selinux_mode:
+        description: "SELinux mode (permissive recommended for initial bringup)"
+        required: true
+        default: "permissive"
+        type: choice
+        options:
+          - "permissive"
+          - "enforcing"
+      android_is_aosp:
+        description: "Append android.is_aosp=1 for LostPrime non-OneUI behavior"
+        required: true
+        default: true
+        type: boolean
+      enable_adb_debug:
+        description: "Enable early ADB debugging (ro.adb.secure=0, mtp,adb) for logcat"
+        required: true
+        default: true
+        type: boolean
+      include_vbmeta:
+        description: "Include AVB-disabled vbmeta.img (flag 0x03)"
+        required: true
+        default: true
+        type: boolean
+      include_full_firmware:
+        description: "Include full SM-M515F firmware blobs (never overwrites TWRP recovery)"
+        required: true
+        default: false
+        type: boolean
+      donor_url:
+        description: "Optional override URL for ColorOS17_A515F_v1.1_Beta.zip"
+        required: false
+        default: ""
+        type: string
+      base_url:
+        description: "Optional override URL for M51 Qualcomm base ROM zip"
+        required: false
+        default: ""
+        type: string
+      upload_target:
+        description: "Where to upload the final flashable zip"
+        required: true
+        default: "gofile"
+        type: choice
+        options:
+          - "gofile"
+          - "release_split"
+          - "both"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ColorOS 17 (M51 / SM7150)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Free runner disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Check free space
+        run: df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup build tools
+        env:
+          TOOLS_BIN: ${{ github.workspace }}/tools_bin
+        run: ./scripts/00_setup_tools.sh
+
+      - name: Fetch donor, M51 base, LostPrime kernel, and optional firmware
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DONOR_URL: ${{ inputs.donor_url }}
+          BASE_URL: ${{ inputs.base_url }}
+          KERNEL_VARIANT: ${{ inputs.kernel_variant }}
+          KERNEL_TAG: ${{ inputs.kernel_tag }}
+          INCLUDE_VBMETA: ${{ inputs.include_vbmeta }}
+          INCLUDE_FULL_FIRMWARE: ${{ inputs.include_full_firmware }}
+        run: ./scripts/01_fetch_inputs.sh
+
+      - name: Extract partitions
+        run: ./scripts/02_extract_images.sh
+
+      - name: Apply M51 Qualcomm & ColorOS 17 anti-bootloop patches
+        env:
+          SELINUX_MODE: ${{ inputs.selinux_mode }}
+          ENABLE_ADB_DEBUG: ${{ inputs.enable_adb_debug }}
+        run: ./scripts/03_patch_port.sh
+
+      - name: Build boot.img & dtbo.img with kurtnettle LostPrime kernel
+        env:
+          TOOLS_BIN: ${{ github.workspace }}/tools_bin
+          SELINUX_MODE: ${{ inputs.selinux_mode }}
+          ANDROID_IS_AOSP: ${{ inputs.android_is_aosp }}
+        run: ./scripts/04_build_kernel.sh
+
+      - name: Pack EROFS flashable zip (TWRP EROFS compatible)
+        env:
+          TOOLS_BIN: ${{ github.workspace }}/tools_bin
+          BUILD_TAG: ${{ inputs.build_tag }}
+          INCLUDE_VBMETA: ${{ inputs.include_vbmeta }}
+          INCLUDE_FULL_FIRMWARE: ${{ inputs.include_full_firmware }}
+        run: ./scripts/05_pack_flashable_zip.sh
+
+      - name: Upload to GoFile
+        if: inputs.upload_target == 'gofile' || inputs.upload_target == 'both'
+        env:
+          OUT_DIR: ${{ github.workspace }}/out
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+        run: python3 ./scripts/upload_gofile.py
+
+      - name: Upload split zip to GitHub Release (2 GB asset limit safe)
+        if: inputs.upload_target == 'release_split' || inputs.upload_target == 'both'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: coloros17-m51-${{ inputs.build_tag }}-${{ github.run_number }}
+        run: |
+          mkdir -p release_parts
+          ZIP_FILE="$(ls out/*.zip | head -n1)"
+          ZIP_BASE="$(basename "$ZIP_FILE")"
+          split -b 1900M -d -a 2 "$ZIP_FILE" "release_parts/${ZIP_BASE}.part"
+          cp -f "${ZIP_FILE}.sha256" release_parts/
+          gh release create "$TAG" release_parts/* \
+            --title "ColorOS 17 M51 ${TAG}" \
+            --notes "Concatenate parts with: \`cat ${ZIP_BASE}.part* > ${ZIP_BASE}\` and verify with \`sha256sum -c ${ZIP_BASE}.sha256\`."
