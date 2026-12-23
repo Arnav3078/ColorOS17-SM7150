@@ -54,7 +54,7 @@ extract_fs_to_dir() {
 
   if echo "$fstype" | grep -qi "EROFS"; then
     echo "    Extracting EROFS $(basename "$img") -> $dest (preserving SELinux xattrs)..."
-    sudo fsck.erofs --extract="$dest" --overwrite "$img"
+    sudo fsck.erofs --extract="$dest" --overwrite --xattrs --preserve "$img"
   elif echo "$fstype" | grep -qi "ext[234]"; then
     echo "    Extracting EXT4 $(basename "$img") -> $dest (preserving SELinux xattrs)..."
     local mnt
@@ -95,6 +95,17 @@ mv -f "$WORK_DIR/meta/boot.img" "$WORK_DIR/meta/base_boot.img"
 if unzip -l "$BASE_ZIP" | awk '{print $4}' | grep -qx "META-INF/com/google/android/update-binary"; then
   unzip -ojq "$BASE_ZIP" "META-INF/com/google/android/update-binary" -d "$WORK_DIR/meta"
   mv -f "$WORK_DIR/meta/update-binary" "$WORK_DIR/meta/base_update-binary"
+fi
+
+
+echo "==> Verifying SELinux xattrs were preserved..."
+if command -v getfattr >/dev/null 2>&1; then
+  INIT_LABEL="$(sudo getfattr --only-values -n security.selinux "$ROOTFS_DIR/system/system/bin/init" 2>/dev/null | tr -d '\0' || true)"
+  echo "    /system/bin/init security.selinux = '${INIT_LABEL:-MISSING}'"
+  if [ -z "$INIT_LABEL" ]; then
+    echo "ERROR: security.selinux xattr missing on /system/bin/init! Aborting to prevent InitFatalReboot." >&2
+    exit 1
+  fi
 fi
 
 rm -rf "$DONOR_RAW" "$BASE_RAW"

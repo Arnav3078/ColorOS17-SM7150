@@ -38,6 +38,14 @@ for part in $LOGICAL_PARTITIONS; do
     "$out_img" \
     "$src"
   sudo fsck.erofs "$out_img" >/dev/null
+  if [ "$part" = "system" ]; then
+    INIT_META="$(sudo dump.erofs --path=/system/bin/init "$out_img" 2>&1 || true)"
+    echo "    verify /system/bin/init: $(echo "$INIT_META" | grep -E 'Xattr size|Uid:' | tr '\n' ' ')"
+    if ! echo "$INIT_META" | grep -qE 'Xattr size: [1-9]'; then
+      echo "ERROR: packed system.img has NO SELinux xattrs on /system/bin/init!" >&2
+      exit 1
+    fi
+  fi
   sz="$(stat -c %s "$out_img")"
   aligned=$(( (sz + 4095) / 4096 * 4096 ))
   if [ "$aligned" -ne "$sz" ]; then
