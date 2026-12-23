@@ -1,0 +1,3 @@
+; ColorOS 17 SM7150 (Galaxy M51) compatibility rules
+; Added idempotently by scripts/03_patch_port.sh
+(allow init kernel (security (setenforce)))

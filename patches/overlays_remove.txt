@@ -1,0 +1,6 @@
+# Exynos Galaxy S10+ / A51 IMS & telephony overlays that conflict with Qualcomm SM7150 QTI RIL
+S10pImsNoVt.apk
+S10pImsVoip.apk
+S10pVolte.apk
+S10pWfc.apk
+S10pWifi.apk

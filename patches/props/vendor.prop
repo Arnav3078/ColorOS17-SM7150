@@ -1,0 +1,46 @@
+# M51 device identity
+bluetooth.device.default_name=Galaxy M51
+ro.product.vendor.brand=samsung
+ro.product.vendor.manufacturer=samsung
+ro.product.vendor.device=m51
+ro.product.vendor.model=SM-M515F
+ro.soc.manufacturer=Qualcomm
+ro.soc.model=SM7150
+ro.board.platform=sm6150
+
+# CRITICAL: ColorOS 17 A51 donor system is 64-bit ONLY (abilist32 empty).
+# Force zygote64 so zygote_secondary never crash-loops loading missing 32-bit libs.
+ro.zygote=zygote64
+ro.vendor.product.cpu.abilist=arm64-v8a
+ro.vendor.product.cpu.abilist32=
+ro.vendor.product.cpu.abilist64=arm64-v8a
+
+# Dynamic partitions
+ro.boot.dynamic_partitions=true
+ro.build.ab_update=false
+
+# Qualcomm Adreno 618 GPU (ensure no Exynos Mali remnants)
+ro.hardware.egl=adreno
+ro.hardware.vulkan=adreno
+ro.sf.lcd_density=420
+
+# M51 display stability (from LostPrime / UN1CA M51 tuning)
+debug.sf.latch_unsignaled=1
+debug.sf.enable_advanced_sf_phase_offset=0
+vendor.display.disable_excl_rect_partial_fb=1
+vendor.display.use_smooth_motion=0
+vendor.display.disable_offline_rotator=1
+vendor.display.enable_async_powermode=0
+vendor.display.enable_early_wakeup=0
+
+# M51 side-mounted capacitive fingerprint
+ro.vendor.fingerprint.type=side
+ro.vendor.fingerprint.sensor_location=1080|800|350
+
+# Audio & LMK
+vendor.audio.offload.buffer.size.kb=256
+ro.lmk.use_psi=true
+ro.lmk.kill_heaviest_task=true
+
+# Anti-bootloop / RescueParty guard
+persist.sys.disable_rescue=true

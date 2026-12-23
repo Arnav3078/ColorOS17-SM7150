@@ -1,0 +1,23 @@
+# ColorOS 17 SM7150 (Galaxy M51) system overrides
+persist.sys.disable_rescue=true
+ro.control_privapp_permissions=log
+ro.netflix.bsp_rev=Q6150-17263-1
+ro.vendor.qti.va_aosp.support=1
+ro.sf.lcd_density=420
+
+# Disable A51 optical UDFPS overrides (M51 has side-mounted capacitive fingerprint)
+persist.vendor.fingerprint.sensor_type=side
+persist.vendor.fingerprint.optical.iconlocation=
+persist.vendor.fingerprint.optical.iconsize=
+
+# Keep shader cache warmup off on initial bringup (safe on Adreno 618 as well)
+service.sf.prime_shader_cache=0
+
+# Bluetooth friendly name
+net.bt.name=Galaxy M51
+
+# Disable broken ColorOS/Exynos UHDR path
+persist.sys.feature.uhdr.support=false
+
+# Avoid IMS retry loops on non-VoLTE cross-vendor port
+persist.dbg.wfc_avail_ovr=0
