@@ -299,7 +299,6 @@ on load-bpf-programs
     exec - root root -- /system/bin/sh /system/etc/m51_bpfload.sh
     setprop bpf.progs_loaded 1
     write /proc/sys/kernel/kptr_restrict 2
-    exec_start netd1shot
     start netd
 
 service bpfloader /system/bin/sh /system/etc/m51_bpfload.sh
@@ -315,6 +314,12 @@ RCEOF
   fi
   echo "    Patched /system/etc/init/netbpfload.rc"
 fi
+NETD_RC="$ROOTFS/system/system/etc/init/netd.rc"
+if [ -f "$NETD_RC" ]; then
+  sudo sed -i 's/^[[:space:]]*reboot_on_failure[[:space:]]\+reboot,netd1shot-fail/# disabled for M51 port: reboot_on_failure reboot,netd1shot-fail/' "$NETD_RC"
+  echo "    Disabled netd1shot reboot_on_failure in /system/etc/init/netd.rc"
+fi
+
 
 echo "==> [7/7] Verifying zygote64 & key anti-bootloop properties..."
 if sudo grep -q "^ro.zygote=zygote64_32" "$VEND_PROP"; then

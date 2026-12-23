@@ -103,19 +103,28 @@ echo "==> Extracting M51 LineageOS 23.2 netbpfload (4.14 kver_override compatibl
 extract_zip_part_to_raw "$BASE_ZIP" "system" "$BASE_RAW"
 extract_fs_to_dir "$BASE_RAW/system.img" "$BASE_RAW/los_system"
 rm -f "$BASE_RAW/system.img"
-LOS_TETHER_APEX="$(find "$BASE_RAW/los_system" -name "com.android.tethering*.apex" 2>/dev/null | head -n1 || true)"
+LOS_TETHER_APEX="$(sudo find "$BASE_RAW/los_system" \( -name "com.android.tethering*.apex" -o -name "com.android.tethering*.capex" \) 2>/dev/null | head -n1 || true)"
+echo "    Found LineageOS tethering apex: ${LOS_TETHER_APEX:-NONE}"
 if [ -n "$LOS_TETHER_APEX" ] && [ -f "$LOS_TETHER_APEX" ]; then
   LOS_APEX_TMP="$(mktemp -d)"
-  sudo unzip -oq "$LOS_TETHER_APEX" apex_payload.img -d "$LOS_APEX_TMP" || true
+  TARGET_APEX="$LOS_TETHER_APEX"
+  if [[ "$LOS_TETHER_APEX" == *.capex ]]; then
+    sudo unzip -oq "$LOS_TETHER_APEX" original_apex -d "$LOS_APEX_TMP" || true
+    [ -f "$LOS_APEX_TMP/original_apex" ] && TARGET_APEX="$LOS_APEX_TMP/original_apex"
+  fi
+  sudo unzip -oq "$TARGET_APEX" apex_payload.img -d "$LOS_APEX_TMP" || true
   if [ -f "$LOS_APEX_TMP/apex_payload.img" ]; then
     LOS_APEX_MNT="$(mktemp -d)"
-    if sudo mount -o ro,loop "$LOS_APEX_TMP/apex_payload.img" "$LOS_APEX_MNT" 2>/dev/null; then
+    if sudo mount -o ro,loop "$LOS_APEX_TMP/apex_payload.img" "$LOS_APEX_MNT"; then
+      echo "    Mounted LOS tethering payload; bin contents: $(sudo ls "$LOS_APEX_MNT/bin" 2>/dev/null | tr '\n' ' ')"
       if [ -f "$LOS_APEX_MNT/bin/netbpfload" ]; then
         sudo cp -a "$LOS_APEX_MNT/bin/netbpfload" "$WORK_DIR/meta/los_netbpfload"
         sudo chmod 755 "$WORK_DIR/meta/los_netbpfload"
-        echo "    Extracted LineageOS 23.2 netbpfload -> meta/los_netbpfload"
+        echo "    OK: Extracted LineageOS 23.2 netbpfload -> meta/los_netbpfload"
       fi
       sudo umount "$LOS_APEX_MNT"
+    else
+      echo "    WARN: Failed to mount LOS tethering apex_payload.img (type=$(file -b "$LOS_APEX_TMP/apex_payload.img"))"
     fi
     rmdir "$LOS_APEX_MNT"
   fi
