@@ -6,13 +6,13 @@ TOOLS_BIN="${TOOLS_BIN:-$ROOT_DIR/tools_bin}"
 mkdir -p "$TOOLS_BIN"
 
 echo "==> Installing system dependencies..."
-sudo apt-get update -qq
-DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq \
-  android-sdk-libsparse-utils attr binutils brotli bzip2 cmake cpio curl \
+sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 update -qq
+DEBIAN_FRONTEND=noninteractive sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=20 install -yq --no-install-recommends \
+  android-sdk-libsparse-utils ca-certificates attr binutils brotli bzip2 cmake cpio curl \
   e2fsprogs erofs-utils file g++ git gzip jq libbrotli-dev libbz2-dev \
-  libabsl-dev libfmt-dev libgtest-dev liblz4-dev libpcre2-dev libprotobuf-dev libudev-dev libunwind-dev libusb-1.0-0-dev zlib1g-dev \
+  libabsl-dev libfmt-dev liblz4-dev libpcre2-dev libprotobuf-dev libudev-dev libusb-1.0-0-dev zlib1g-dev \
   libzstd-dev lz4 ninja-build pkg-config protobuf-compiler python3 python3-pip \
-  python3-venv unzip zip 7zip clang lld
+  python3-venv unzip zip 7zip
 
 echo "==> Installing gdown..."
 python3 -m pip install --break-system-packages -q gdown requests || \
