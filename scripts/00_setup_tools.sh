@@ -10,7 +10,7 @@ sudo apt-get update -qq
 DEBIAN_FRONTEND=noninteractive sudo apt-get install -yq \
   android-sdk-libsparse-utils attr binutils brotli bzip2 cmake cpio curl \
   e2fsprogs erofs-utils file g++ git gzip jq libbrotli-dev libbz2-dev \
-  libfmt-dev libgtest-dev liblz4-dev libpcre2-dev libprotobuf-dev libunwind-dev \
+  libabsl-dev libfmt-dev libgtest-dev liblz4-dev libpcre2-dev libprotobuf-dev libudev-dev libunwind-dev libusb-1.0-0-dev zlib1g-dev \
   libzstd-dev lz4 ninja-build pkg-config protobuf-compiler python3 python3-pip \
   python3-venv unzip zip 7zip clang lld
 
@@ -42,7 +42,8 @@ if ! command -v lpmake >/dev/null 2>&1 && [ ! -x "$TOOLS_BIN/lpmake" ]; then
     https://github.com/nmeum/android-tools.git "$AT_TMP/android-tools"
   cmake -S "$AT_TMP/android-tools" -B "$AT_TMP/build" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
-    -DANDROID_TOOLS_USE_BUNDLED_FMT=ON
+    -DANDROID_TOOLS_USE_BUNDLED_FMT=ON \
+    -DANDROID_TOOLS_ADB_ENABLE_MDNS=OFF
   cmake --build "$AT_TMP/build" --target lpmake lpunpack lpdump -j"$(nproc)"
   cp -a "$AT_TMP/build/vendor/lpmake" "$TOOLS_BIN/lpmake"
   cp -a "$AT_TMP/build/vendor/lpunpack" "$TOOLS_BIN/lpunpack"
