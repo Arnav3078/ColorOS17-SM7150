@@ -53,8 +53,19 @@ extract_fs_to_dir() {
   sudo mkdir -p "$dest"
 
   if echo "$fstype" | grep -qi "EROFS"; then
-    echo "    Extracting EROFS $(basename "$img") -> $dest (preserving SELinux xattrs)..."
-    sudo fsck.erofs --extract="$dest" --overwrite --xattrs --preserve "$img"
+    echo "    Extracting EROFS $(basename "$img") -> $dest (preserving SELinux xattrs via kernel loop mount)..."
+    sudo modprobe erofs || true
+    local mnt
+    mnt="$(mktemp -d)"
+    if sudo mount -t erofs -o ro,loop "$img" "$mnt"; then
+      sudo cp -a --preserve=all "$mnt/." "$dest/"
+      sudo umount "$mnt"
+      rmdir "$mnt"
+    else
+      rmdir "$mnt"
+      echo "    WARN: kernel erofs mount failed; falling back to fsck.erofs..."
+      sudo fsck.erofs --extract="$dest" --overwrite --preserve "$img"
+    fi
   elif echo "$fstype" | grep -qi "ext[234]"; then
     echo "    Extracting EXT4 $(basename "$img") -> $dest (preserving SELinux xattrs)..."
     local mnt
