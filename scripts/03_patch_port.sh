@@ -690,6 +690,38 @@ STPY
   echo "    Removed stale services.{odex,vdex,art}"
 fi
 
+echo "==> [6.92/7] Patching system libmeminfo.so GPU BPF abortOnMismatch (clears ActivityManager crash after Launcher starts)..."
+MEMINFO_SO="$ROOTFS/system/system/lib64/libmeminfo.so"
+if [ -f "$MEMINFO_SO" ]; then
+  sudo python3 - "$MEMINFO_SO" << 'MEMPY'
+import struct, subprocess, sys
+
+path = sys.argv[1]
+d = bytearray(open(path, "rb").read())
+nm_out = subprocess.check_output(["nm", "-DC", path], text=True)
+patched = 0
+for ln in nm_out.splitlines():
+    parts = ln.split(None, 2)
+    if len(parts) != 3:
+        continue
+    sym = parts[2]
+    if any(k in sym for k in ["ReadGpuTotalUsageKb(", "ReadPerProcessGpuMem(", "ReadProcessGpuUsageKb("]):
+        off = int(parts[0], 16)
+        struct.pack_into("<II", d, off, 0x52800000, 0xd65f03c0)  # mov w0, #0 ; ret
+        print(f"    Patched {sym} @ {hex(off)} -> return 0")
+        patched += 1
+
+assert patched >= 1, "No GPU BPF functions found in libmeminfo.so!"
+print(f"    Total libmeminfo.so patches: {patched}")
+open(path, "wb").write(d)
+MEMPY
+  sudo chown 0:0 "$MEMINFO_SO"
+  sudo chmod 644 "$MEMINFO_SO"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_lib_file:s0" "$MEMINFO_SO" 2>/dev/null || true
+  fi
+fi
+
 echo "==> [6.95/7] Patching vendor hwcomposer.qcom.so SetClientTarget dataspace check (fixes stuck logo)..."
 HWC_SO="$ROOTFS/vendor/lib64/hw/hwcomposer.qcom.so"
 if [ -f "$HWC_SO" ]; then
