@@ -760,6 +760,31 @@ HWCPY
   fi
 fi
 
+echo "==> [6.96/7] Patching vendor composer@2.4-service to skip unknown ColorOS 17 commands (0x8000000)..."
+COMP_BIN="$ROOTFS/vendor/bin/hw/android.hardware.graphics.composer@2.4-service"
+if [ -f "$COMP_BIN" ]; then
+  sudo python3 - "$COMP_BIN" << 'CMPY'
+import struct, sys
+
+path = sys.argv[1]
+d = bytearray(open(path, "rb").read())
+# At 0x18d88: tbz w0, #0, 0x18e6c (0x36000720) aborts the frame command queue on unknown cmd 0x8000000.
+# Replace with nop (0xd503201f) so the loop advances past payload and processes the next command cleanly.
+off = 0x18d88
+if off + 4 <= len(d) and struct.unpack_from("<I", d, off)[0] == 0x36000720:
+    struct.pack_into("<I", d, off, 0xd503201f)
+    print(f"    Patched composer@2.4-service unknown-cmd abort @ {hex(off)} -> nop")
+else:
+    raise AssertionError(f"Unexpected insn at {hex(off)}: {hex(struct.unpack_from('<I', d, off)[0])}")
+open(path, "wb").write(d)
+CMPY
+  sudo chown 0:2000 "$COMP_BIN"
+  sudo chmod 755 "$COMP_BIN"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:hal_graphics_composer_default_exec:s0" "$COMP_BIN" 2>/dev/null || true
+  fi
+fi
+
 echo "==> [7/7] Verifying zygote64 & key anti-bootloop properties..."
 if sudo grep -q "^ro.zygote=zygote64_32" "$VEND_PROP"; then
   echo "ERROR: vendor/build.prop still has zygote64_32!" >&2
