@@ -19,15 +19,35 @@ BASE_ZIP="$DL_DIR/base_m51_los.zip"
 KERNEL_ZIP="$DL_DIR/lostprime_m51.zip"
 FW_DIR="$DL_DIR/m51_firmwares"
 
+download_gdrive() {
+  local target="$1"
+  local dest="$2"
+  local file_id="$target"
+  if [[ "$target" =~ /d/([a-zA-Z0-9_-]+) ]]; then
+    file_id="${BASH_REMATCH[1]}"
+  elif [[ "$target" == *"id="* ]]; then
+    file_id="$(echo "$target" | sed -nE 's/.*[?&]id=([a-zA-Z0-9_-]+).*/\1/p')"
+  fi
+  echo "    Downloading GDrive ID ${file_id} via direct usercontent endpoint..."
+  if curl -fSL --retry 3 --retry-delay 5 -o "$dest" "https://drive.usercontent.google.com/download?id=${file_id}&export=download&confirm=t"; then
+    if unzip -tqq "$dest" >/dev/null 2>&1; then
+      return 0
+    fi
+    echo "    WARN: Direct GDrive endpoint did not return a valid zip; trying gdown..."
+    rm -f "$dest"
+  fi
+  python3 -m gdown -O "$dest" --retries 3 "$target"
+}
+
 echo "==> [1/4] Fetching ColorOS 17 A51 donor zip..."
 if [ -n "$DONOR_URL" ]; then
   if [[ "$DONOR_URL" == *"drive.google.com"* ]]; then
-    python3 -m gdown -O "$DONOR_ZIP" --retries 3 "$DONOR_URL"
+    download_gdrive "$DONOR_URL" "$DONOR_ZIP"
   else
     curl -fSL --retry 3 --retry-delay 5 -o "$DONOR_ZIP" "$DONOR_URL"
   fi
 else
-  python3 -m gdown -O "$DONOR_ZIP" --retries 3 "$DEFAULT_DONOR_GDRIVE_ID"
+  download_gdrive "$DEFAULT_DONOR_GDRIVE_ID" "$DONOR_ZIP"
 fi
 [ -s "$DONOR_ZIP" ] || { echo "ERROR: Donor zip empty/missing!" >&2; exit 1; }
 unzip -tqq "$DONOR_ZIP" >/dev/null || { echo "ERROR: Donor zip corrupted!" >&2; exit 1; }
@@ -37,14 +57,14 @@ echo "==> [2/4] Fetching M51 Qualcomm base ROM (LineageOS 23.2 / Android 16 QPR2
 VERIFY_BASE_SHA=false
 if [ -n "$BASE_URL" ]; then
   if [[ "$BASE_URL" == *"drive.google.com"* ]]; then
-    python3 -m gdown -O "$BASE_ZIP" --retries 3 "$BASE_URL"
+    download_gdrive "$BASE_URL" "$BASE_ZIP"
   else
     curl -fSL --retry 3 --retry-delay 5 -o "$BASE_ZIP" "$BASE_URL"
   fi
 else
   VERIFY_BASE_SHA=true
   echo "    Trying fast Google Drive mirror (${DEFAULT_BASE_GDRIVE_ID})..."
-  if ! python3 -m gdown -O "$BASE_ZIP" --retries 3 "$DEFAULT_BASE_GDRIVE_ID"; then
+  if ! download_gdrive "$DEFAULT_BASE_GDRIVE_ID" "$BASE_ZIP"; then
     echo "    WARN: Google Drive mirror failed; falling back to SourceForge..."
     curl -fSL --retry 3 --retry-delay 5 -o "$BASE_ZIP" "$DEFAULT_BASE_URL"
   fi
