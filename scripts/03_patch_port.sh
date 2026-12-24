@@ -565,6 +565,113 @@ if [ -f "$LMKD_RC" ]; then
   echo "    Removed 'critical' from /system/etc/init/lmkd.rc (prevents reboot-to-bootloader on bringup)"
 fi
 
+echo "==> [6.9/7] Patching SoundTriggerMiddlewareService Lifecycle.onStart (prevents infinite ISoundTriggerHw loop on M51)..."
+SERVICES_JAR="$ROOTFS/system/system/framework/services.jar"
+if [ -f "$SERVICES_JAR" ]; then
+  sudo python3 - "$SERVICES_JAR" << 'STPY'
+import hashlib, struct, sys, zipfile, zlib
+
+jar_path = sys.argv[1]
+
+def uleb128(buf, off):
+    res = 0
+    shift = 0
+    while True:
+        b = buf[off]
+        off += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, off
+        shift += 7
+
+def patch_dex_onstart(dex_bytes):
+    d = bytearray(dex_bytes)
+    _, string_ids_off = struct.unpack_from("<II", d, 0x38)
+    _, type_ids_off = struct.unpack_from("<II", d, 0x40)
+    _, method_ids_off = struct.unpack_from("<II", d, 0x58)
+    class_defs_size, class_defs_off = struct.unpack_from("<II", d, 0x60)
+
+    def get_str(idx):
+        off = struct.unpack_from("<I", d, string_ids_off + idx * 4)[0]
+        _, off = uleb128(d, off)
+        end = d.index(0, off)
+        return d[off:end].decode("utf-8", errors="replace")
+
+    def get_type(idx):
+        return get_str(struct.unpack_from("<I", d, type_ids_off + idx * 4)[0])
+
+    def get_method(idx):
+        cidx, _, nidx = struct.unpack_from("<HHI", d, method_ids_off + idx * 8)
+        return get_type(cidx), get_str(nidx)
+
+    for i in range(class_defs_size):
+        base = class_defs_off + i * 32
+        class_idx, _, _, _, _, _, class_data_off, _ = struct.unpack_from("<IIIIIIII", d, base)
+        cname = get_type(class_idx)
+        if cname != "Lcom/android/server/soundtrigger_middleware/SoundTriggerMiddlewareService$Lifecycle;":
+            continue
+        off = class_data_off
+        sf, off = uleb128(d, off)
+        inf, off = uleb128(d, off)
+        dm, off = uleb128(d, off)
+        vm, off = uleb128(d, off)
+        for _ in range(sf + inf):
+            _, off = uleb128(d, off)
+            _, off = uleb128(d, off)
+        for label, cnt in [("direct", dm), ("virtual", vm)]:
+            midx = 0
+            for _ in range(cnt):
+                diff, off = uleb128(d, off)
+                _, off = uleb128(d, off)
+                code_off, off = uleb128(d, off)
+                midx += diff
+                _, mname = get_method(midx)
+                if mname == "onStart" and code_off != 0:
+                    _, _, _, tries_sz, _, insns_sz = struct.unpack_from("<HHHHII", d, code_off)
+                    assert tries_sz == 0, f"Unexpected tries_sz={tries_sz}"
+                    # Replace method body with return-void (0x000e) + nops (0x0000)
+                    struct.pack_into("<H", d, code_off + 16, 0x000E)
+                    for j in range(1, insns_sz):
+                        struct.pack_into("<H", d, code_off + 16 + j * 2, 0x0000)
+                    # Clear debug_info_off so verifier/stack traces never mismatch
+                    struct.pack_into("<I", d, code_off + 8, 0)
+                    # Recompute SHA-1 signature (bytes 32..end) and Adler32 checksum (bytes 12..end)
+                    d[12:32] = hashlib.sha1(d[32:]).digest()
+                    struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xFFFFFFFF)
+                    print(f"    Patched SoundTriggerMiddlewareService$Lifecycle.onStart @ {hex(code_off)} (insns_sz={insns_sz}) -> return-void")
+                    return bytes(d), True
+    return dex_bytes, False
+
+tmp_jar = jar_path + ".tmp"
+patched_any = False
+with zipfile.ZipFile(jar_path, "r") as zin, zipfile.ZipFile(tmp_jar, "w") as zout:
+    for item in zin.infolist():
+        data = zin.read(item.filename)
+        if item.filename.endswith(".dex") and not patched_any:
+            data, did = patch_dex_onstart(data)
+            if did:
+                patched_any = True
+        # Store .dex uncompressed (matches Android ART zipalign expectations)
+        zinfo = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+        zinfo.external_attr = item.external_attr
+        zinfo.compress_type = zipfile.ZIP_STORED if item.filename.endswith(".dex") else item.compress_type
+        zout.writestr(zinfo, data)
+
+assert patched_any, "SoundTriggerMiddlewareService$Lifecycle.onStart not found in services.jar!"
+import os
+os.replace(tmp_jar, jar_path)
+print("    Updated services.jar successfully")
+STPY
+  sudo chown 0:0 "$SERVICES_JAR"
+  sudo chmod 644 "$SERVICES_JAR"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$SERVICES_JAR" 2>/dev/null || true
+  fi
+  # Drop stale precompiled odex/vdex/art for services.jar so ART executes the patched DEX
+  sudo rm -f "$ROOTFS/system/system/framework/oat/arm64/services.odex"              "$ROOTFS/system/system/framework/oat/arm64/services.vdex"              "$ROOTFS/system/system/framework/oat/arm64/services.art"
+  echo "    Removed stale services.{odex,vdex,art}"
+fi
+
 echo "==> [7/7] Verifying zygote64 & key anti-bootloop properties..."
 if sudo grep -q "^ro.zygote=zygote64_32" "$VEND_PROP"; then
   echo "ERROR: vendor/build.prop still has zygote64_32!" >&2
