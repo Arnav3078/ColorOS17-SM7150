@@ -10,7 +10,7 @@ OUT_DIR="${OUT_DIR:-$ROOT_DIR/out}"
 TOOLS_BIN="${TOOLS_BIN:-$ROOT_DIR/tools_bin}"
 PATH="$TOOLS_BIN:$PATH"
 
-BUILD_TAG="${BUILD_TAG:-v1.0-Beta}"
+BUILD_TAG="${BUILD_TAG:-v1.0.1-Beta}"
 INCLUDE_VBMETA="${INCLUDE_VBMETA:-true}"
 INCLUDE_FULL_FIRMWARE="${INCLUDE_FULL_FIRMWARE:-false}"
 LP_TAG="$(cat "$DL_DIR/lostprime_tag.txt" 2>/dev/null || echo "LostPrime")"
