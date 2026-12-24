@@ -845,25 +845,171 @@ else
   echo "    WARN: $PHONESKY_SRC not found; Play Store stub left unchanged"
 fi
 
-# 3. Fix OplusCamera camera_id_list ("52" does not exist on M51; real IDs are 0, 1, 2, 3, 54)
+# 3a. Fix OplusCamera camera_unit_config for Samsung SM7150 HAL:
+#     - camera_id_list: ["0", "1", "2"] (rear_main, front_main, rear_wide; "52" doesn't exist on M51)
+#     - mode_operation_mode & feature_operation_mode -> "0" (OnePlus vendor opmode 0x8001 crashes
+#       com.samsung.chi.override.so in AdvancedCameraUsecase::Destroy)
 CAM_CFG="$ROOTFS/product/framework/coloros-camera-donor/etc/camera/config/camera_unit_config"
 if [ -f "$CAM_CFG" ]; then
   sudo python3 - "$CAM_CFG" << 'CAMPY'
-import sys
+import json, sys
 p = sys.argv[1]
-txt = open(p, "r", encoding="utf-8", errors="ignore").read()
-if '"52"' in txt:
-    txt = txt.replace('"52"', '"3"')
-    open(p, "w", encoding="utf-8", newline="\n").write(txt)
-    print("    Patched camera_unit_config: replaced nonexistent ID \"52\" -> \"3\"")
-else:
-    print("    camera_unit_config already patched (no \"52\" found)")
+cfg = json.load(open(p, "r", encoding="utf-8", errors="ignore"))
+cfg["camera_id_list"] = ["0", "1", "2"]
+for k in list(cfg.get("mode_operation_mode", {}).keys()):
+    cfg["mode_operation_mode"][k] = "0"
+for mode, feats in cfg.get("feature_operation_mode", {}).items():
+    for feat, vals in feats.items():
+        for vk in list(vals.keys()):
+            vals[vk] = "0"
+with open(p, "w", encoding="utf-8", newline="\n") as f:
+    json.dump(cfg, f, indent=2)
+print("    Patched camera_unit_config: camera_id_list=[0,1,2] and operation modes -> 0")
 CAMPY
   sudo chown 0:0 "$CAM_CFG"
   sudo chmod 644 "$CAM_CFG"
   if command -v setfattr >/dev/null 2>&1; then
     sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$CAM_CFG" 2>/dev/null || true
   fi
+fi
+
+# 3b. Patch com.oplus.camera.unit.sdk.jar (classes.dex): swap 31 const-string "exynos9611" -> "qcom"
+#     The A51 donor already has Samsung m30s camera support (reading ro.m30s.camera.rear_wide=2),
+#     but gates all 31 call sites on Build.HARDWARE == "exynos9611". M51 reports "qcom".
+UNIT_SDK="$ROOTFS/product/framework/com.oplus.camera.unit.sdk.jar"
+if [ -f "$UNIT_SDK" ]; then
+  sudo python3 - "$UNIT_SDK" << 'SDKPY'
+import hashlib, os, struct, sys, zipfile, zlib
+
+jar_path = sys.argv[1]
+tmp_path = jar_path + ".m51tmp"
+
+def patch_dex_str_ref(d: bytearray, old_s: bytes, new_s: bytes) -> int:
+    str_ids_size, str_ids_off = struct.unpack_from("<II", d, 56)
+    def read_str(idx):
+        off = struct.unpack_from("<I", d, str_ids_off + idx * 4)[0]
+        while d[off] & 0x80:
+            off += 1
+        off += 1
+        end = d.index(b"\x00", off)
+        return bytes(d[off:end])
+
+    old_idx = new_idx = None
+    for i in range(str_ids_size):
+        s = read_str(i)
+        if s == old_s:
+            old_idx = i
+        elif s == new_s:
+            new_idx = i
+    if old_idx is None:
+        return 0
+    assert new_idx is not None, f"{new_s!r} not in string_ids!"
+    assert old_idx < 65536 and new_idx < 65536, "Need const-string/jumbo!"
+
+    def read_uleb128(pos):
+        res = 0
+        shift = 0
+        while True:
+            b = d[pos]
+            pos += 1
+            res |= (b & 0x7f) << shift
+            if not (b & 0x80):
+                return res, pos
+            shift += 7
+
+    class_defs_size, class_defs_off = struct.unpack_from("<II", d, 96)
+    patched = 0
+    seen_code = set()
+    for c in range(class_defs_size):
+        cd_off = class_defs_off + c * 32
+        class_data_off = struct.unpack_from("<I", d, cd_off + 24)[0]
+        if class_data_off == 0:
+            continue
+        pos = class_data_off
+        sf, pos = read_uleb128(pos)
+        inf, pos = read_uleb128(pos)
+        dm, pos = read_uleb128(pos)
+        vm, pos = read_uleb128(pos)
+        for _ in range(sf + inf):
+            _, pos = read_uleb128(pos)
+            _, pos = read_uleb128(pos)
+        for _ in range(dm + vm):
+            _, pos = read_uleb128(pos)
+            _, pos = read_uleb128(pos)
+            code_off, pos = read_uleb128(pos)
+            if code_off == 0 or code_off in seen_code:
+                continue
+            seen_code.add(code_off)
+            insns_size = struct.unpack_from("<I", d, code_off + 12)[0]
+            insns_start = code_off + 16
+            u = 0
+            while u < insns_size:
+                word = struct.unpack_from("<H", d, insns_start + u * 2)[0]
+                op = word & 0xff
+                if op == 0x1a:  # const-string
+                    sidx = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
+                    if sidx == old_idx:
+                        struct.pack_into("<H", d, insns_start + u * 2 + 2, new_idx)
+                        patched += 1
+                    u += 2
+                elif op == 0x1b:  # const-string/jumbo
+                    sidx = struct.unpack_from("<I", d, insns_start + u * 2 + 2)[0]
+                    if sidx == old_idx:
+                        struct.pack_into("<I", d, insns_start + u * 2 + 2, new_idx)
+                        patched += 1
+                    u += 3
+                elif op == 0x00:
+                    hi = word >> 8
+                    if hi == 0x01:
+                        sz = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
+                        u += sz * 2 + 4
+                    elif hi == 0x02:
+                        sz = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
+                        u += sz * 4 + 2
+                    elif hi == 0x03:
+                        ew = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
+                        sz = struct.unpack_from("<I", d, insns_start + u * 2 + 4)[0]
+                        u += (sz * ew + 1) // 2 + 4
+                    else:
+                        u += 1
+                elif op in (0x01,0x04,0x07,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x1d,0x1e,0x21,0x27,0x28,0x7b,0x7c,0x7d,0x7e,0x7f,0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,0xb0,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf):
+                    u += 1
+                elif op in (0x02,0x05,0x08,0x13,0x15,0x16,0x19,0x1c,0x1f,0x20,0x22,0x23,0x29,0x2d,0x2e,0x2f,0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x4b,0x4c,0x4d,0x4e,0x4f,0x50,0x51,0x52,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x5b,0x5c,0x5d,0x5e,0x5f,0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf,0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,0xe0,0xe1,0xe2):
+                    u += 2
+                elif op in (0x03,0x06,0x09,0x14,0x17,0x24,0x25,0x26,0x2a,0x2b,0x2c,0x6e,0x6f,0x70,0x71,0x72,0x74,0x75,0x76,0x77,0x78,0xfe,0xff):
+                    u += 3
+                elif op in (0xfa,0xfb):
+                    u += 4
+                elif op == 0x18:
+                    u += 5
+                else:
+                    u += 1
+
+    if patched > 0:
+        d[12:32] = hashlib.sha1(d[32:]).digest()
+        struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xffffffff)
+    return patched
+
+total = 0
+with zipfile.ZipFile(jar_path, "r") as zin, zipfile.ZipFile(tmp_path, "w") as zout:
+    for item in zin.infolist():
+        data = zin.read(item.filename)
+        if item.filename == "classes.dex":
+            d = bytearray(data)
+            n = patch_dex_str_ref(d, b"exynos9611", b"qcom")
+            total += n
+            assert n >= 20, f"Expected >=20 exynos9611 refs in unit_sdk.jar, got {n}"
+            data = bytes(d)
+        zout.writestr(item, data)
+os.replace(tmp_path, jar_path)
+print(f"    Patched com.oplus.camera.unit.sdk.jar: {total} exynos9611 -> qcom refs")
+SDKPY
+  sudo chown 0:0 "$UNIT_SDK"
+  sudo chmod 644 "$UNIT_SDK"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$UNIT_SDK" 2>/dev/null || true
+  fi
+  sudo rm -f "$ROOTFS/product/framework/oat/arm64/com.oplus.camera.unit.sdk."* 2>/dev/null || true
 fi
 
 # 4a. Remove A51 optical UDFPS fingerprint animation overlays (M51 uses side-mounted capacitive sensor)
@@ -920,6 +1066,25 @@ if [ -f "$DONOR_ZIP_PATH" ]; then
       fi
     done
 
+    # facehal -> libcamera2ndk_vendor.so requires cameraservice HIDL 2.1/2.2 in /vendor/lib64/
+    for hlib in android.frameworks.cameraservice.device@2.1.so android.frameworks.cameraservice.service@2.2.so; do
+      HSRC=""
+      if [ -f "$VSRC/lib64/$hlib" ]; then
+        HSRC="$VSRC/lib64/$hlib"
+      elif [ -f "$ROOTFS/system/system/lib64/$hlib" ]; then
+        HSRC="$ROOTFS/system/system/lib64/$hlib"
+      fi
+      if [ -n "$HSRC" ]; then
+        sudo install -D -o 0 -g 0 -m 0644 "$HSRC" "$VDST/lib64/$hlib"
+        if command -v setfattr >/dev/null 2>&1; then
+          sudo setfattr -n security.selinux -v "u:object_r:vendor_file:s0" "$VDST/lib64/$hlib" 2>/dev/null || true
+        fi
+        echo "      Installed /vendor/lib64/$hlib (from ${HSRC#$ROOTFS})"
+      else
+        echo "      WARN: Missing $hlib for facehal!" >&2
+      fi
+    done
+
     # facehal also checks /vendor/lib64/facehal/libjni_stfaceunlock_api.so
     sudo mkdir -p "$VDST/lib64/facehal"
     sudo ln -sf ../libjni_stfaceunlock_api.so "$VDST/lib64/facehal/libjni_stfaceunlock_api.so"
@@ -960,6 +1125,75 @@ if [ -f "$MY_PRODUCT_PROP" ]; then
   set_single_prop "$MY_PRODUCT_PROP" "ro.product.cpuinfo" "Snapdragon 730G"
   set_single_prop "$MY_PRODUCT_PROP" "ro.product.oplus.cpuinfo" "Snapdragon 730G"
 fi
+
+# 6. Fix DT2W infinite wake loop on M51 sec_ts (aot_enable,1 fires phantom EV_KEY 455/F4 on LPM entry,
+#    which also prevents Tilt Detector / Raise to Wake from staying armed while asleep)
+DT2W_RC="$ROOTFS/system/system/etc/init/s10p_dt2w.rc"
+if [ -f "$DT2W_RC" ]; then
+  sudo tee "$DT2W_RC" >/dev/null << 'DT2WEOF'
+# M51 ColorOS 17: keep sec_ts aot_enable disabled so LPM entry doesn't emit phantom 0x01c7 wake events
+on property:sys.boot_completed=1
+    write /sys/class/sec/tsp/cmd aot_enable,0
+DT2WEOF
+  sudo chown 0:0 "$DT2W_RC"
+  sudo chmod 644 "$DT2W_RC"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$DT2W_RC" 2>/dev/null || true
+  fi
+  echo "    Patched s10p_dt2w.rc -> aot_enable,0 (fixes DT2W wake loop & unblocks Raise to Wake)"
+fi
+
+SEC_KL="$ROOTFS/system/system/usr/keylayout/sec_touchscreen.kl"
+if [ -f "$SEC_KL" ]; then
+  sudo sed -i 's/^[[:space:]]*key[[:space:]]\+455[[:space:]]\+F4/# key 455   F4 (disabled on M51: phantom LPM wake event)/' "$SEC_KL"
+  sudo chown 0:0 "$SEC_KL"
+  sudo chmod 644 "$SEC_KL"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$SEC_KL" 2>/dev/null || true
+  fi
+  echo "    Commented out key 455 F4 in sec_touchscreen.kl"
+fi
+
+# 7. Fix About Phone battery capacity (6000 -> 7000 mAh) and strip OnePlus 13 wireless charging features
+PWR_PROF="$ROOTFS/system/my_product/cust/CN/etc/power_profile/power_profile.xml"
+if [ -f "$PWR_PROF" ]; then
+  sudo sed -i 's|<item name="battery.capacity">6000</item>|<item name="battery.capacity">7000</item>|' "$PWR_PROF"
+  sudo chown 0:0 "$PWR_PROF"
+  sudo chmod 644 "$PWR_PROF"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$PWR_PROF" 2>/dev/null || true
+  fi
+  echo "    Patched power_profile.xml -> battery.capacity 7000 mAh"
+fi
+
+for FXML in \
+  "$ROOTFS/system/my_product/etc/extension/com.oplus.app-features.xml" \
+  "$ROOTFS/system/my_product/etc/extension/feature_com.android.battery.xml" \
+  "$ROOTFS/system/my_product/etc/permissions/com.oppo.features_allnet_android.xml"; do
+  if [ -f "$FXML" ]; then
+    sudo python3 - "$FXML" << 'WLPY'
+import sys
+p = sys.argv[1]
+drop = (
+    "oplus.power.onwirelesscharger.support",
+    "os.charge.settings.wirelesscharge.support",
+    "oplus.power.wirelesschgwhenwired.support",
+    "os.charge.settings.wirelesschargingcoil.position",
+    "os.charge.settings.wirelesscharging.power",
+)
+lines = open(p, "r", encoding="utf-8", errors="ignore").readlines()
+kept = [ln for ln in lines if not any(k in ln for k in drop)]
+if len(kept) != len(lines):
+    open(p, "w", encoding="utf-8", newline="\n").writelines(kept)
+    print(f"    Stripped {len(lines) - len(kept)} wireless charging line(s) from {p}")
+WLPY
+    sudo chown 0:0 "$FXML"
+    sudo chmod 644 "$FXML"
+    if command -v setfattr >/dev/null 2>&1; then
+      sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$FXML" 2>/dev/null || true
+    fi
+  fi
+done
 
 echo "==> [7/7] Verifying zygote64 & key anti-bootloop properties..."
 if sudo grep -q "^ro.zygote=zygote64_32" "$VEND_PROP"; then
