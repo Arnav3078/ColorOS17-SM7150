@@ -298,17 +298,56 @@ if command -v chcon >/dev/null 2>&1; then
 fi
 
 # Patch donor libnetd_updatable.so from com.android.tethering.apex to bypass 4.19/5.4 abort on LostPrime 4.14.357
-DONOR_TETHER_APEX="$(sudo find "$ROOTFS/system" -name "com.android.tethering.apex" 2>/dev/null | head -n1 || true)"
+DONOR_TETHER_APEX="$(sudo find "$ROOTFS/system" -maxdepth 4 \( -name "com.android.tethering.apex" -o -name "com.android.tethering.capex" \) 2>/dev/null | head -n1 || true)"
 M51_NETD_LIB="$ROOTFS/system/system/lib64/libnetd_updatable_m51.so"
-if [ -n "$DONOR_TETHER_APEX" ] && [ -f "$DONOR_TETHER_APEX" ]; then
-  DT_TMP="$(mktemp -d)"
-  sudo unzip -oq "$DONOR_TETHER_APEX" apex_payload.img -d "$DT_TMP" || true
-  if [ -f "$DT_TMP/apex_payload.img" ]; then
-    DT_MNT="$(mktemp -d)"
-    if sudo mount -o ro,loop "$DT_TMP/apex_payload.img" "$DT_MNT"; then
-      if [ -f "$DT_MNT/lib64/libnetd_updatable.so" ]; then
-        sudo cp -a "$DT_MNT/lib64/libnetd_updatable.so" "$M51_NETD_LIB"
-        sudo python3 - "$M51_NETD_LIB" << 'LPY'
+if [ -z "$DONOR_TETHER_APEX" ] || [ ! -f "$DONOR_TETHER_APEX" ]; then
+  echo "ERROR: donor com.android.tethering.(c)apex not found under $ROOTFS/system" >&2
+  exit 1
+fi
+DT_TMP="$(mktemp -d)"
+INNER_APEX="$DONOR_TETHER_APEX"
+if [[ "$DONOR_TETHER_APEX" == *.capex ]]; then
+  sudo unzip -oq "$DONOR_TETHER_APEX" original_apex -d "$DT_TMP"
+  INNER_APEX="$DT_TMP/original_apex"
+fi
+sudo unzip -oq "$INNER_APEX" apex_payload.img -d "$DT_TMP"
+if [ ! -f "$DT_TMP/apex_payload.img" ]; then
+  echo "ERROR: apex_payload.img missing inside $DONOR_TETHER_APEX" >&2
+  sudo rm -rf "$DT_TMP"
+  exit 1
+fi
+
+SRC_NETD_SO=""
+DT_MNT="$(mktemp -d)"
+if sudo mount -o ro,loop "$DT_TMP/apex_payload.img" "$DT_MNT" 2>/dev/null; then
+  if [ -f "$DT_MNT/lib64/libnetd_updatable.so" ]; then
+    sudo cp -a "$DT_MNT/lib64/libnetd_updatable.so" "$DT_TMP/libnetd_updatable.so"
+    SRC_NETD_SO="$DT_TMP/libnetd_updatable.so"
+  fi
+  sudo umount "$DT_MNT"
+elif command -v fsck.erofs >/dev/null 2>&1; then
+  echo "    (mount -o ro,loop unavailable; extracting apex_payload.img via fsck.erofs...)"
+  DT_EXT="$(mktemp -d)"
+  sudo fsck.erofs --extract="$DT_EXT" --force "$DT_TMP/apex_payload.img"
+  FOUND_SO="$(sudo find "$DT_EXT" -name "libnetd_updatable.so" | head -n1 || true)"
+  if [ -n "$FOUND_SO" ] && [ -f "$FOUND_SO" ]; then
+    sudo cp -a "$FOUND_SO" "$DT_TMP/libnetd_updatable.so"
+    SRC_NETD_SO="$DT_TMP/libnetd_updatable.so"
+  fi
+  sudo rm -rf "$DT_EXT"
+fi
+rmdir "$DT_MNT" 2>/dev/null || true
+
+if [ -z "$SRC_NETD_SO" ] || [ ! -f "$SRC_NETD_SO" ]; then
+  echo "ERROR: Failed to extract libnetd_updatable.so from $DONOR_TETHER_APEX" >&2
+  sudo rm -rf "$DT_TMP"
+  exit 1
+fi
+
+sudo cp -a "$SRC_NETD_SO" "$M51_NETD_LIB"
+sudo rm -rf "$DT_TMP"
+
+sudo python3 - "$M51_NETD_LIB" << 'LPY'
 import re, struct, subprocess, sys
 
 path = sys.argv[1]
@@ -333,9 +372,8 @@ for od_bin in ["aarch64-linux-gnu-objdump", "llvm-objdump"]:
         dis = subprocess.check_output([od_bin, "-d", path], text=True)
         lines = dis.splitlines()
         for i, ln in enumerate(lines):
-            # Match: cmp w8, #0x412  or  cmp w8, #0x140  followed by b.hi <target>
-            if re.search(r"cmp\s+w8,\s+#0x(412|140)", ln) and i + 1 < len(lines):
-                m = re.search(r"^\s*([0-9a-f]+):.*b\.hi\s+([0-9a-f]+)", lines[i + 1])
+            if re.search(r"cmp\s+w8,\s+#0x(412|140)\b", ln) and i + 1 < len(lines):
+                m = re.search(r"^\s*([0-9a-f]+):.* b\.hi\s+([0-9a-f]+)", lines[i + 1])
                 if m:
                     off = int(m.group(1), 16)
                     tgt = int(m.group(2), 16)
@@ -358,19 +396,111 @@ if patched_kver == 0:
 print(f"    Total kver checks patched: {patched_kver}")
 open(path, "wb").write(d)
 LPY
-        sudo chown 0:0 "$M51_NETD_LIB"
-        sudo chmod 644 "$M51_NETD_LIB"
-        if command -v chcon >/dev/null 2>&1; then
-          sudo chcon u:object_r:system_lib_file:s0 "$M51_NETD_LIB" 2>/dev/null || true
-        fi
-        echo "    Installed /system/lib64/libnetd_updatable_m51.so"
-      fi
-      sudo umount "$DT_MNT"
-    fi
-    rmdir "$DT_MNT"
-  fi
-  sudo rm -rf "$DT_TMP"
+
+sudo chown 0:0 "$M51_NETD_LIB"
+sudo chmod 644 "$M51_NETD_LIB"
+if command -v setfattr >/dev/null 2>&1; then
+  sudo setfattr -n security.selinux -v "u:object_r:system_lib_file:s0" "$M51_NETD_LIB" 2>/dev/null || true
+elif command -v chcon >/dev/null 2>&1; then
+  sudo chcon u:object_r:system_lib_file:s0 "$M51_NETD_LIB" 2>/dev/null || true
 fi
+echo "    Installed /system/lib64/libnetd_updatable_m51.so"
+
+# Patch donor libservice-connectivity.so from com.android.tethering.apex to bypass BPF_MAP_TYPE_RINGBUF (Linux 5.8+) abort on 4.14.357
+M51_SC_LIB="$ROOTFS/system/system/lib64/libservice-connectivity_m51.so"
+SC_TMP="$(mktemp -d)"
+SC_INNER="$DONOR_TETHER_APEX"
+if [[ "$DONOR_TETHER_APEX" == *.capex ]]; then
+  sudo unzip -oq "$DONOR_TETHER_APEX" original_apex -d "$SC_TMP"
+  SC_INNER="$SC_TMP/original_apex"
+fi
+sudo unzip -oq "$SC_INNER" apex_payload.img -d "$SC_TMP"
+SRC_SC_SO=""
+SC_MNT="$(mktemp -d)"
+if sudo mount -o ro,loop "$SC_TMP/apex_payload.img" "$SC_MNT" 2>/dev/null; then
+  if [ -f "$SC_MNT/lib64/libservice-connectivity.so" ]; then
+    sudo cp -a "$SC_MNT/lib64/libservice-connectivity.so" "$SC_TMP/libservice-connectivity.so"
+    SRC_SC_SO="$SC_TMP/libservice-connectivity.so"
+  fi
+  sudo umount "$SC_MNT"
+elif command -v fsck.erofs >/dev/null 2>&1; then
+  SC_EXT="$(mktemp -d)"
+  sudo fsck.erofs --extract="$SC_EXT" --force "$SC_TMP/apex_payload.img"
+  FOUND_SC="$(sudo find "$SC_EXT" -name "libservice-connectivity.so" | head -n1 || true)"
+  if [ -n "$FOUND_SC" ] && [ -f "$FOUND_SC" ]; then
+    sudo cp -a "$FOUND_SC" "$SC_TMP/libservice-connectivity.so"
+    SRC_SC_SO="$SC_TMP/libservice-connectivity.so"
+  fi
+  sudo rm -rf "$SC_EXT"
+fi
+rmdir "$SC_MNT" 2>/dev/null || true
+
+if [ -z "$SRC_SC_SO" ] || [ ! -f "$SRC_SC_SO" ]; then
+  echo "ERROR: Failed to extract libservice-connectivity.so from $DONOR_TETHER_APEX" >&2
+  sudo rm -rf "$SC_TMP"
+  exit 1
+fi
+
+sudo cp -a "$SRC_SC_SO" "$M51_SC_LIB"
+sudo rm -rf "$SC_TMP"
+
+sudo python3 - "$M51_SC_LIB" << 'SCPY'
+import struct, subprocess, sys
+
+path = sys.argv[1]
+d = bytearray(open(path, "rb").read())
+
+def sym_off(needle):
+    out = subprocess.check_output(["nm", "-DC", path], text=True)
+    for ln in out.splitlines():
+        parts = ln.split(None, 2)
+        if len(parts) == 3 and needle in parts[2]:
+            return int(parts[0], 16)
+    return None
+
+patched = 0
+# 1. LocalNetEventHandler::GetRingbuf()::$_0 abort branch @ 0xf450 (cbnz w8, 0xf48c -> nop)
+getrb = sym_off("LocalNetEventHandler::GetRingbuf()")
+if getrb == 0xf378 and struct.unpack_from("<I", d, 0xf450)[0] == 0x350001e8:
+    struct.pack_into("<I", d, 0xf450, 0xd503201f)  # nop
+    patched += 1
+    print("    Patched GetRingbuf abort branch @ 0xf450 -> nop")
+elif getrb is not None:
+    # Dynamic search for cbnz w8 near GetRingbuf+0xd8
+    for off in range(getrb, min(getrb + 0x160, len(d) - 4), 4):
+        insn = struct.unpack_from("<I", d, off)[0]
+        if (insn & 0xFF00001F) == 0x35000008 and struct.unpack_from("<I", d, off - 4)[0] == 0xb94023e8:
+            struct.pack_into("<I", d, off, 0xd503201f)
+            patched += 1
+            print(f"    Patched GetRingbuf abort branch (dyn) @ {hex(off)} -> nop")
+            break
+
+# 2. nativeGetLocalNetAccessRingbufFd @ 0xdfb0 -> return nullptr cleanly
+if struct.unpack_from("<I", d, 0xdfb0)[0] == 0xd503233f and struct.unpack_from("<I", d, 0xdfdc)[0] == 0x94001c47:
+    struct.pack_into("<II", d, 0xdfb0, 0xaa1f03e0, 0xd65f03c0)  # mov x0, xzr ; ret
+    patched += 1
+    print("    Patched nativeGetLocalNetAccessRingbufFd @ 0xdfb0 -> return nullptr")
+
+# 3. RingbufEventPoller<LoopbackAccessEvent>::RunEventLoop() -> ret cleanly
+run_off = sym_off("RingbufEventPoller<LoopbackAccessEvent>::RunEventLoop()")
+if run_off is not None:
+    struct.pack_into("<I", d, run_off, 0xd65f03c0)  # ret
+    patched += 1
+    print(f"    Patched RingbufEventPoller::RunEventLoop @ {hex(run_off)} -> ret")
+
+assert patched >= 2, f"Expected >=2 patches in libservice-connectivity.so, got {patched}"
+print(f"    Total libservice-connectivity patches: {patched}")
+open(path, "wb").write(d)
+SCPY
+
+sudo chown 0:0 "$M51_SC_LIB"
+sudo chmod 644 "$M51_SC_LIB"
+if command -v setfattr >/dev/null 2>&1; then
+  sudo setfattr -n security.selinux -v "u:object_r:system_lib_file:s0" "$M51_SC_LIB" 2>/dev/null || true
+elif command -v chcon >/dev/null 2>&1; then
+  sudo chcon u:object_r:system_lib_file:s0 "$M51_SC_LIB" 2>/dev/null || true
+fi
+echo "    Installed /system/lib64/libservice-connectivity_m51.so"
 
 if [ -f "$NETBPF_RC" ]; then
   sudo tee "$NETBPF_RC" >/dev/null << 'RCEOF'
@@ -381,6 +511,7 @@ on load-bpf-programs
     write /proc/sys/kernel/kptr_restrict 1
     exec - root root -- /system/bin/sh /system/etc/m51_bpfload.sh
     mount none /system/lib64/libnetd_updatable_m51.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
+    mount none /system/lib64/libservice-connectivity_m51.so /apex/com.android.tethering/lib64/libservice-connectivity.so bind
     setprop bpf.progs_loaded 1
     write /proc/sys/kernel/kptr_restrict 2
     start netd
