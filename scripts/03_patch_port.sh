@@ -481,6 +481,18 @@ if struct.unpack_from("<I", d, 0xdfb0)[0] == 0xd503233f and struct.unpack_from("
     patched += 1
     print("    Patched nativeGetLocalNetAccessRingbufFd @ 0xdfb0 -> return nullptr")
 
+# 3. LoopbackEventHandler::Start()/Stop() -> return cleanly (fixes ConnectivityService.systemReadyInternal abort in AMS.systemReady)
+lb_start = sym_off("LoopbackEventHandler::Start()")
+if lb_start is not None:
+    struct.pack_into("<II", d, lb_start, 0x52800000, 0xd65f03c0)  # mov w0, #0 ; ret
+    patched += 1
+    print(f"    Patched LoopbackEventHandler::Start @ {hex(lb_start)} -> return 0")
+lb_stop = sym_off("LoopbackEventHandler::Stop()")
+if lb_stop is not None:
+    struct.pack_into("<I", d, lb_stop, 0xd65f03c0)  # ret
+    patched += 1
+    print(f"    Patched LoopbackEventHandler::Stop @ {hex(lb_stop)} -> ret")
+
 # 3. RingbufEventPoller<LoopbackAccessEvent>::RunEventLoop() -> ret cleanly
 run_off = sym_off("RingbufEventPoller<LoopbackAccessEvent>::RunEventLoop()")
 if run_off is not None:
