@@ -604,11 +604,16 @@ def patch_dex_onstart(dex_bytes):
         cidx, _, nidx = struct.unpack_from("<HHI", d, method_ids_off + idx * 8)
         return get_type(cidx), get_str(nidx)
 
+    patched_count = 0
     for i in range(class_defs_size):
         base = class_defs_off + i * 32
         class_idx, _, _, _, _, _, class_data_off, _ = struct.unpack_from("<IIIIIIII", d, base)
         cname = get_type(class_idx)
-        if cname != "Lcom/android/server/soundtrigger_middleware/SoundTriggerMiddlewareService$Lifecycle;":
+        target_methods = {
+            "Lcom/android/server/soundtrigger_middleware/SoundTriggerMiddlewareService$Lifecycle;": ("onStart",),
+            "Lcom/android/server/soundtrigger/SoundTriggerService;": ("onBootPhase",),
+        }
+        if cname not in target_methods:
             continue
         off = class_data_off
         sf, off = uleb128(d, off)
@@ -626,7 +631,7 @@ def patch_dex_onstart(dex_bytes):
                 code_off, off = uleb128(d, off)
                 midx += diff
                 _, mname = get_method(midx)
-                if mname == "onStart" and code_off != 0:
+                if mname in target_methods[cname] and code_off != 0:
                     _, _, _, tries_sz, _, insns_sz = struct.unpack_from("<HHHHII", d, code_off)
                     assert tries_sz == 0, f"Unexpected tries_sz={tries_sz}"
                     # Replace method body with return-void (0x000e) + nops (0x0000)
@@ -635,11 +640,12 @@ def patch_dex_onstart(dex_bytes):
                         struct.pack_into("<H", d, code_off + 16 + j * 2, 0x0000)
                     # Clear debug_info_off so verifier/stack traces never mismatch
                     struct.pack_into("<I", d, code_off + 8, 0)
-                    # Recompute SHA-1 signature (bytes 32..end) and Adler32 checksum (bytes 12..end)
-                    d[12:32] = hashlib.sha1(d[32:]).digest()
-                    struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xFFFFFFFF)
-                    print(f"    Patched SoundTriggerMiddlewareService$Lifecycle.onStart @ {hex(code_off)} (insns_sz={insns_sz}) -> return-void")
-                    return bytes(d), True
+                    print(f"    Patched {cname}.{mname} @ {hex(code_off)} (insns_sz={insns_sz}) -> return-void")
+                    patched_count += 1
+    if patched_count > 0:
+        d[12:32] = hashlib.sha1(d[32:]).digest()
+        struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xFFFFFFFF)
+        return bytes(d), True
     return dex_bytes, False
 
 tmp_jar = jar_path + ".tmp"
@@ -670,6 +676,44 @@ STPY
   # Drop stale precompiled odex/vdex/art for services.jar so ART executes the patched DEX
   sudo rm -f "$ROOTFS/system/system/framework/oat/arm64/services.odex"              "$ROOTFS/system/system/framework/oat/arm64/services.vdex"              "$ROOTFS/system/system/framework/oat/arm64/services.art"
   echo "    Removed stale services.{odex,vdex,art}"
+fi
+
+echo "==> [6.95/7] Patching vendor hwcomposer.qcom.so SetClientTarget dataspace check (fixes stuck logo)..."
+HWC_SO="$ROOTFS/vendor/lib64/hw/hwcomposer.qcom.so"
+if [ -f "$HWC_SO" ]; then
+  sudo python3 - "$HWC_SO" << 'HWCPY'
+import struct, subprocess, sys
+
+path = sys.argv[1]
+d = bytearray(open(path, "rb").read())
+
+# Find sdm::HWCDisplay::SetClientTarget(native_handle const*, int, int, hwc_region)
+fn_off = None
+nm_out = subprocess.check_output(["nm", "-DC", path], text=True)
+for ln in nm_out.splitlines():
+    if "HWCDisplay::SetClientTarget(" in ln:
+        fn_off = int(ln.split()[0], 16)
+        break
+
+patched = False
+if fn_off is not None:
+    # Look for: cmp w4, w0 (0x6b00009f) followed by b.ne <offset> (0x540000e1 or any b.ne)
+    for off in range(fn_off, min(fn_off + 0x160, len(d) - 8), 4):
+        c_insn, b_insn = struct.unpack_from("<II", d, off)
+        if c_insn == 0x6b00009f and (b_insn & 0xFF00001F) == 0x54000001:
+            struct.pack_into("<I", d, off + 4, 0xd503201f)  # nop
+            print(f"    Patched HWCDisplay::SetClientTarget dataspace b.ne @ {hex(off + 4)} -> nop")
+            patched = True
+            break
+
+assert patched, "Failed to locate HWCDisplay::SetClientTarget dataspace b.ne!"
+open(path, "wb").write(d)
+HWCPY
+  sudo chown 0:0 "$HWC_SO"
+  sudo chmod 644 "$HWC_SO"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:same_process_hal_file:s0" "$HWC_SO" 2>/dev/null || true
+  fi
 fi
 
 echo "==> [7/7] Verifying zygote64 & key anti-bootloop properties..."
