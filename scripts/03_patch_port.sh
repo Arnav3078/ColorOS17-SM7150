@@ -827,8 +827,17 @@ if [ -f "$PHONESKY_SRC" ]; then
   sudo chown 0:0 "$ROOTFS/product/priv-app/Phonesky" "$ROOTFS/product/priv-app/Phonesky/Phonesky.apk"
   sudo chmod 755 "$ROOTFS/product/priv-app/Phonesky"
   sudo chmod 644 "$ROOTFS/product/priv-app/Phonesky/Phonesky.apk"
+  # Extract ARM64 native libs (e.g. libmappedcountercacheversionjni.so) so Play Store doesn't crash with UnsatisfiedLinkError
+  sudo mkdir -p "$ROOTFS/product/priv-app/Phonesky/lib/arm64"
+  sudo unzip -oq -j "$PHONESKY_SRC" "lib/arm64-v8a/*.so" -d "$ROOTFS/product/priv-app/Phonesky/lib/arm64" 2>/dev/null || true
+  sudo chown -R 0:0 "$ROOTFS/product/priv-app/Phonesky/lib"
+  sudo chmod 755 "$ROOTFS/product/priv-app/Phonesky/lib" "$ROOTFS/product/priv-app/Phonesky/lib/arm64"
+  sudo chmod 644 "$ROOTFS/product/priv-app/Phonesky/lib/arm64/"*.so 2>/dev/null || true
   if command -v setfattr >/dev/null 2>&1; then
-    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$ROOTFS/product/priv-app/Phonesky" "$ROOTFS/product/priv-app/Phonesky/Phonesky.apk" 2>/dev/null || true
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" \
+      "$ROOTFS/product/priv-app/Phonesky" "$ROOTFS/product/priv-app/Phonesky/Phonesky.apk" \
+      "$ROOTFS/product/priv-app/Phonesky/lib" "$ROOTFS/product/priv-app/Phonesky/lib/arm64" \
+      "$ROOTFS/product/priv-app/Phonesky/lib/arm64/"*.so 2>/dev/null || true
   fi
   PK_PERM_SRC="$ROOT_DIR/patches/permissions/privapp-permissions-phonesky-m51.xml"
   if [ -f "$PK_PERM_SRC" ]; then
