@@ -44,3 +44,11 @@ ro.lmk.kill_heaviest_task=true
 
 # Anti-bootloop / RescueParty guard
 persist.sys.disable_rescue=true
+
+# Fix ColorOS 17 SurfaceFlinger + SM7150 SDM HWC2 color mode mismatch
+# Prevents: HWCDisplay::SetClientTarget: New Dataspace = 142671872 not matching Dataspace from color mode = 0
+ro.surface_flinger.use_color_management=false
+ro.surface_flinger.has_wide_color_display=false
+ro.surface_flinger.has_HDR_display=false
+ro.surface_flinger.wcg_composition_dataspace=0
+vendor.display.enable_default_color_mode=0
