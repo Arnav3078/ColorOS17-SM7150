@@ -297,13 +297,90 @@ if command -v chcon >/dev/null 2>&1; then
   sudo chcon u:object_r:system_file:s0 "$M51_BPF_SH" 2>/dev/null || true
 fi
 
+# Patch donor libnetd_updatable.so from com.android.tethering.apex to bypass 4.19/5.4 abort on LostPrime 4.14.357
+DONOR_TETHER_APEX="$(sudo find "$ROOTFS/system" -name "com.android.tethering.apex" 2>/dev/null | head -n1 || true)"
+M51_NETD_LIB="$ROOTFS/system/system/lib64/libnetd_updatable_m51.so"
+if [ -n "$DONOR_TETHER_APEX" ] && [ -f "$DONOR_TETHER_APEX" ]; then
+  DT_TMP="$(mktemp -d)"
+  sudo unzip -oq "$DONOR_TETHER_APEX" apex_payload.img -d "$DT_TMP" || true
+  if [ -f "$DT_TMP/apex_payload.img" ]; then
+    DT_MNT="$(mktemp -d)"
+    if sudo mount -o ro,loop "$DT_TMP/apex_payload.img" "$DT_MNT"; then
+      if [ -f "$DT_MNT/lib64/libnetd_updatable.so" ]; then
+        sudo cp -a "$DT_MNT/lib64/libnetd_updatable.so" "$M51_NETD_LIB"
+        sudo python3 - "$M51_NETD_LIB" << 'LPY'
+import re, struct, subprocess, sys
+
+path = sys.argv[1]
+d = bytearray(open(path, "rb").read())
+
+# 1. Make libnetd_updatable_init return 0 cleanly (prevents abort when A17 prog_netd_egress_stats absent)
+init_off = None
+nm_out = subprocess.check_output(["nm", "-D", path], text=True)
+for line in nm_out.splitlines():
+    parts = line.split()
+    if len(parts) >= 3 and parts[2].startswith("libnetd_updatable_init"):
+        init_off = int(parts[0], 16)
+        break
+assert init_off is not None, "libnetd_updatable_init symbol not found!"
+struct.pack_into("<II", d, init_off, 0x52800000, 0xd65f03c0)  # mov w0, #0 ; ret
+print(f"    Patched libnetd_updatable_init @ {hex(init_off)} -> return 0")
+
+# 2. Patch BpfHandler kver b.hi checks (4.19 / 5.4) dynamically via objdump if available
+patched_kver = 0
+for od_bin in ["aarch64-linux-gnu-objdump", "llvm-objdump"]:
+    try:
+        dis = subprocess.check_output([od_bin, "-d", path], text=True)
+        lines = dis.splitlines()
+        for i, ln in enumerate(lines):
+            # Match: cmp w8, #0x412  or  cmp w8, #0x140  followed by b.hi <target>
+            if re.search(r"cmp\s+w8,\s+#0x(412|140)", ln) and i + 1 < len(lines):
+                m = re.search(r"^\s*([0-9a-f]+):.*b\.hi\s+([0-9a-f]+)", lines[i + 1])
+                if m:
+                    off = int(m.group(1), 16)
+                    tgt = int(m.group(2), 16)
+                    branch = 0x14000000 | (((tgt - off) >> 2) & 0x03FFFFFF)
+                    struct.pack_into("<I", d, off, branch)
+                    patched_kver += 1
+                    print(f"    Patched kver check @ {hex(off)} -> b {hex(tgt)}")
+        break
+    except FileNotFoundError:
+        continue
+
+# Fallback exact offset check for ColorOS 17 BuildId 97ffeaf3cb7c3b1228460563e2887f9b
+if patched_kver == 0:
+    for off, expected, target in [(0x61d4, 0x540008c8, 0x62ec), (0x62f4, 0x54001ce8, 0x6690)]:
+        if off + 4 <= len(d) and struct.unpack_from("<I", d, off)[0] == expected:
+            struct.pack_into("<I", d, off, 0x14000000 | (((target - off) >> 2) & 0x03FFFFFF))
+            patched_kver += 1
+            print(f"    Patched kver check (fallback) @ {hex(off)} -> b {hex(target)}")
+
+print(f"    Total kver checks patched: {patched_kver}")
+open(path, "wb").write(d)
+LPY
+        sudo chown 0:0 "$M51_NETD_LIB"
+        sudo chmod 644 "$M51_NETD_LIB"
+        if command -v chcon >/dev/null 2>&1; then
+          sudo chcon u:object_r:system_lib_file:s0 "$M51_NETD_LIB" 2>/dev/null || true
+        fi
+        echo "    Installed /system/lib64/libnetd_updatable_m51.so"
+      fi
+      sudo umount "$DT_MNT"
+    fi
+    rmdir "$DT_MNT"
+  fi
+  sudo rm -rf "$DT_TMP"
+fi
+
 if [ -f "$NETBPF_RC" ]; then
   sudo tee "$NETBPF_RC" >/dev/null << 'RCEOF'
+# 2026 2 37 0 0 # 26q2 sdk/api level 37.0 - Android 17 Cinnamon Bun QPR0
+# CRITICAL: Keep line 1 intact! libbpf_android, libmemevents, and libnetd_updatable sscanf() line 1.
 # Patched for Galaxy M51 (SM7150 / LostPrime 4.14.357)
-# Prevents ColorOS 17 apex netbpfload (requires 4.19+) from triggering reboot,bpfloader-failed
 on load-bpf-programs
     write /proc/sys/kernel/kptr_restrict 1
     exec - root root -- /system/bin/sh /system/etc/m51_bpfload.sh
+    mount none /system/lib64/libnetd_updatable_m51.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
     setprop bpf.progs_loaded 1
     write /proc/sys/kernel/kptr_restrict 2
     start netd

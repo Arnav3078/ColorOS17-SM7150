@@ -14,7 +14,7 @@ APT_OPTS=(-o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIP
 echo "==> Installing runtime dependencies..."
 sudo apt-get "${APT_OPTS[@]}" update -qq
 DEBIAN_FRONTEND=noninteractive sudo apt-get "${APT_OPTS[@]}" install -yq --no-install-recommends \
-  android-sdk-libsparse-utils attr brotli ca-certificates cpio curl erofs-utils \
+  android-sdk-libsparse-utils attr binutils binutils-aarch64-linux-gnu brotli ca-certificates cpio curl erofs-utils \
   file git gzip jq lz4 python3 python3-pip unzip zip
 
 echo "==> Installing gdown..."
