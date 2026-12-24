@@ -1,6 +1,6 @@
-# CRITICAL: M51 LineageOS 23.2 vendor exposes HIDL 2.1 fingerprint HAL (NOT AIDL).
-# Leaving this as 1 causes ColorOS AuthService to hang waiting for AIDL fingerprint.
-vendor.fingerprint.aidl.support=0
+# M51 LineageOS 23.2 vendor exposes AIDL v4 fingerprint HAL (IFingerprint/default).
+# ColorOS AuthService requires this set to 1 to bind the AIDL HAL (otherwise hangs waiting for HIDL 2.1).
+vendor.fingerprint.aidl.support=1
 
 # Qualcomm DPM feature flag (from a71-common lineage-23.2)
 persist.vendor.dpm.feature=11

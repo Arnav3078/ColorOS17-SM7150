@@ -785,6 +785,182 @@ CMPY
   fi
 fi
 
+echo "==> [6.97/7] Applying M51 live-verified bug fixes (drawer, Play Store, camera, facehal, UDFPS cleanup, About Phone)..."
+
+# 1. Default App Drawer mode (launcher_mode=1) on first boot after wipe
+if [ -f "$DEFAULTS_SH" ] && ! sudo grep -q "m51_fixes_v1.done" "$DEFAULTS_SH"; then
+  sudo tee -a "$DEFAULTS_SH" >/dev/null << 'M51DEF'
+
+# ColorOS 17 M51: default to App Drawer mode (launcher_mode=1) once per data wipe
+M51M=/data/misc/m51_fixes_v1.done
+if [ ! -f "$M51M" ]; then
+  LPREF=/data/user_de/0/com.android.launcher/shared_prefs/com.android.launcher_unique_shared_prefs.xml
+  if [ -f "$LPREF" ]; then
+    /system/bin/am force-stop com.android.launcher 2>/dev/null || true
+    sleep 1
+    LOWNER=$(stat -c '%u:%g' "$LPREF" 2>/dev/null || echo "")
+    if grep -q 'name="launcher_mode"' "$LPREF"; then
+      sed -i 's/<int name="launcher_mode" value="[0-9]*" \/>/<int name="launcher_mode" value="1" \/>/' "$LPREF"
+    else
+      sed -i 's|</map>|    <int name="launcher_mode" value="1" />\n</map>|' "$LPREF"
+    fi
+    [ -n "$LOWNER" ] && chown "$LOWNER" "$LPREF" 2>/dev/null || true
+    chmod 660 "$LPREF" 2>/dev/null || true
+    restorecon "$LPREF" 2>/dev/null || true
+    touch "$M51M"
+    log -t s10p_defaults "m51_fixes_v1: enabled launcher drawer mode (launcher_mode=1)"
+  fi
+fi
+M51DEF
+  echo "    Added one-time launcher drawer mode default (launcher_mode=1) to s10p_defaults.sh"
+fi
+
+# 2. Replace 25 KB CN01 GooglePlayServicesUpdater stub with real ARM64 Google Play Store (Phonesky.apk)
+PHONESKY_SRC="${DL_DIR:-$ROOT_DIR/downloads}/Phonesky.apk"
+if [ -f "$PHONESKY_SRC" ]; then
+  if [ -d "$ROOTFS/system/my_product/priv-app/GooglePlayServicesUpdater" ]; then
+    sudo rm -rf "$ROOTFS/system/my_product/priv-app/GooglePlayServicesUpdater"
+    echo "    Removed CN01 stub /my_product/priv-app/GooglePlayServicesUpdater"
+  fi
+  sudo mkdir -p "$ROOTFS/product/priv-app/Phonesky"
+  sudo cp -f "$PHONESKY_SRC" "$ROOTFS/product/priv-app/Phonesky/Phonesky.apk"
+  sudo chown 0:0 "$ROOTFS/product/priv-app/Phonesky" "$ROOTFS/product/priv-app/Phonesky/Phonesky.apk"
+  sudo chmod 755 "$ROOTFS/product/priv-app/Phonesky"
+  sudo chmod 644 "$ROOTFS/product/priv-app/Phonesky/Phonesky.apk"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$ROOTFS/product/priv-app/Phonesky" "$ROOTFS/product/priv-app/Phonesky/Phonesky.apk" 2>/dev/null || true
+  fi
+  PK_PERM_SRC="$ROOT_DIR/patches/permissions/privapp-permissions-phonesky-m51.xml"
+  if [ -f "$PK_PERM_SRC" ]; then
+    sudo mkdir -p "$ROOTFS/product/etc/permissions"
+    sudo cp -f "$PK_PERM_SRC" "$ROOTFS/product/etc/permissions/privapp-permissions-phonesky-m51.xml"
+    sudo chown 0:0 "$ROOTFS/product/etc/permissions/privapp-permissions-phonesky-m51.xml"
+    sudo chmod 644 "$ROOTFS/product/etc/permissions/privapp-permissions-phonesky-m51.xml"
+    if command -v setfattr >/dev/null 2>&1; then
+      sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$ROOTFS/product/etc/permissions/privapp-permissions-phonesky-m51.xml" 2>/dev/null || true
+    fi
+  fi
+  echo "    Installed real ARM64 Google Play Store -> /product/priv-app/Phonesky/Phonesky.apk"
+else
+  echo "    WARN: $PHONESKY_SRC not found; Play Store stub left unchanged"
+fi
+
+# 3. Fix OplusCamera camera_id_list ("52" does not exist on M51; real IDs are 0, 1, 2, 3, 54)
+CAM_CFG="$ROOTFS/product/framework/coloros-camera-donor/etc/camera/config/camera_unit_config"
+if [ -f "$CAM_CFG" ]; then
+  sudo python3 - "$CAM_CFG" << 'CAMPY'
+import sys
+p = sys.argv[1]
+txt = open(p, "r", encoding="utf-8", errors="ignore").read()
+if '"52"' in txt:
+    txt = txt.replace('"52"', '"3"')
+    open(p, "w", encoding="utf-8", newline="\n").write(txt)
+    print("    Patched camera_unit_config: replaced nonexistent ID \"52\" -> \"3\"")
+else:
+    print("    camera_unit_config already patched (no \"52\" found)")
+CAMPY
+  sudo chown 0:0 "$CAM_CFG"
+  sudo chmod 644 "$CAM_CFG"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$CAM_CFG" 2>/dev/null || true
+  fi
+fi
+
+# 4a. Remove A51 optical UDFPS fingerprint animation overlays (M51 uses side-mounted capacitive sensor)
+UDFPS_REMOVED=0
+while IFS= read -r -d '' ovl; do
+  echo "    Removing optical UDFPS overlay: ${ovl#$ROOTFS}"
+  sudo rm -rf "$ovl"
+  UDFPS_REMOVED=$((UDFPS_REMOVED + 1))
+done < <(sudo find "$ROOTFS" \( -iname "*fingerprint*anim*" -o -iname "*udfps*overlay*" \) -print0 2>/dev/null || true)
+echo "    Removed $UDFPS_REMOVED optical UDFPS overlay path(s)"
+
+# 4b. Port donor's standalone SoC-independent software Face Unlock AIDL v4 HAL (SenseTime/TFLite + Camera2)
+DONOR_ZIP_PATH="${DL_DIR:-$ROOT_DIR/downloads}/donor_coloros17_a51.zip"
+if [ -f "$DONOR_ZIP_PATH" ]; then
+  echo "    Extracting Face Unlock AIDL v4 HAL (facehal) from donor vendor..."
+  FH_TMP="$(mktemp -d)"
+  unzip -oq "$DONOR_ZIP_PATH" "vendor.new.dat.br" "vendor.transfer.list" -d "$FH_TMP"
+  brotli -d -o "$FH_TMP/vendor.new.dat" "$FH_TMP/vendor.new.dat.br"
+  rm -f "$FH_TMP/vendor.new.dat.br"
+  python3 "$ROOT_DIR/tools/sdat2img.py" "$FH_TMP/vendor.transfer.list" "$FH_TMP/vendor.new.dat" "$FH_TMP/vendor.img" >/dev/null
+  rm -f "$FH_TMP/vendor.transfer.list" "$FH_TMP/vendor.new.dat"
+  mkdir -p "$FH_TMP/vdir"
+  fsck.erofs --extract="$FH_TMP/vdir" --force "$FH_TMP/vendor.img" >/dev/null 2>&1
+  rm -f "$FH_TMP/vendor.img"
+
+  VSRC="$FH_TMP/vdir"
+  VDST="$ROOTFS/vendor"
+  if [ -f "$VSRC/bin/hw/android.hardware.biometrics.face-service.facehal" ]; then
+    sudo install -D -o 0 -g 2000 -m 0755 \
+      "$VSRC/bin/hw/android.hardware.biometrics.face-service.facehal" \
+      "$VDST/bin/hw/android.hardware.biometrics.face-service.facehal"
+    sudo install -D -o 0 -g 0 -m 0644 \
+      "$VSRC/etc/init/android.hardware.biometrics.face-service.facehal.rc" \
+      "$VDST/etc/init/android.hardware.biometrics.face-service.facehal.rc"
+    sudo install -D -o 0 -g 0 -m 0644 \
+      "$VSRC/etc/vintf/manifest/android.hardware.biometrics.face-service.facehal.xml" \
+      "$VDST/etc/vintf/manifest/android.hardware.biometrics.face-service.facehal.xml"
+
+    for lib in \
+      libjni_stfaceunlock_api.so \
+      libfacehal_jni.so \
+      libtensorflowlite.so \
+      libtensorflowlite_gpu_delegate.so \
+      libcamera2ndk_vendor.so \
+      libsf_foundation_old.so; do
+      if [ -f "$VSRC/lib64/$lib" ]; then
+        sudo install -D -o 0 -g 0 -m 0644 "$VSRC/lib64/$lib" "$VDST/lib64/$lib"
+        if command -v setfattr >/dev/null 2>&1; then
+          sudo setfattr -n security.selinux -v "u:object_r:vendor_file:s0" "$VDST/lib64/$lib" 2>/dev/null || true
+        fi
+        echo "      Installed /vendor/lib64/$lib"
+      else
+        echo "      WARN: Missing $lib in donor vendor!" >&2
+      fi
+    done
+
+    # facehal also checks /vendor/lib64/facehal/libjni_stfaceunlock_api.so
+    sudo mkdir -p "$VDST/lib64/facehal"
+    sudo ln -sf ../libjni_stfaceunlock_api.so "$VDST/lib64/facehal/libjni_stfaceunlock_api.so"
+
+    if command -v setfattr >/dev/null 2>&1; then
+      sudo setfattr -n security.selinux -v "u:object_r:hal_face_default_exec:s0" \
+        "$VDST/bin/hw/android.hardware.biometrics.face-service.facehal" 2>/dev/null || true
+      sudo setfattr -n security.selinux -v "u:object_r:vendor_configs_file:s0" \
+        "$VDST/etc/init/android.hardware.biometrics.face-service.facehal.rc" \
+        "$VDST/etc/vintf/manifest/android.hardware.biometrics.face-service.facehal.xml" 2>/dev/null || true
+    fi
+
+    V_FC="$VDST/etc/selinux/vendor_file_contexts"
+    if [ -f "$V_FC" ] && ! sudo grep -q "face-service\\\\.facehal" "$V_FC"; then
+      echo '/vendor/bin/hw/android\.hardware\.biometrics\.face-service\.facehal u:object_r:hal_face_default_exec:s0' | sudo tee -a "$V_FC" >/dev/null
+    fi
+    echo "    Installed Face Unlock AIDL v4 HAL (facehal + SenseTime/TFLite libs)"
+  else
+    echo "    WARN: facehal not found in donor vendor"
+  fi
+  rm -rf "$FH_TMP"
+fi
+
+# 5. Update About Phone device info & maintainer (Arnav3078, Galaxy M51, Snapdragon 730G, 64MP, 6.7")
+MY_MANIFEST_PROP="$ROOTFS/system/my_manifest/build.prop"
+MY_PRODUCT_PROP="$ROOTFS/system/my_product/build.prop"
+if [ -f "$MY_MANIFEST_PROP" ]; then
+  set_single_prop "$MY_MANIFEST_PROP" "ro.build.version.oplusrom.display" "17.0.1 | Arnav3078"
+  set_single_prop "$MY_MANIFEST_PROP" "ro.vendor.oplus.market.name" "Galaxy M51"
+  set_single_prop "$MY_MANIFEST_PROP" "ro.vendor.oplus.market.enname" "Galaxy M51"
+fi
+if [ -f "$MY_PRODUCT_PROP" ]; then
+  set_single_prop "$MY_PRODUCT_PROP" "ro.build.version.oplusrom.display" "17.0.1 | Arnav3078"
+  set_single_prop "$MY_PRODUCT_PROP" "ro.oplus.display.screenSizeInches.primary" "6.7"
+  set_single_prop "$MY_PRODUCT_PROP" "ro.oplus.display.screenSizeCentimeter.primary" "17.02"
+  set_single_prop "$MY_PRODUCT_PROP" "ro.vendor.oplus.camera.backCamSize" "64MP+12MP+5MP+5MP"
+  set_single_prop "$MY_PRODUCT_PROP" "ro.vendor.oplus.camera.frontCamSize" "32MP"
+  set_single_prop "$MY_PRODUCT_PROP" "ro.product.cpuinfo" "Snapdragon 730G"
+  set_single_prop "$MY_PRODUCT_PROP" "ro.product.oplus.cpuinfo" "Snapdragon 730G"
+fi
+
 echo "==> [7/7] Verifying zygote64 & key anti-bootloop properties..."
 if sudo grep -q "^ro.zygote=zygote64_32" "$VEND_PROP"; then
   echo "ERROR: vendor/build.prop still has zygote64_32!" >&2
