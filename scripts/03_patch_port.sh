@@ -882,9 +882,13 @@ CAMPY
   fi
 fi
 
-# 3b. Patch com.oplus.camera.unit.sdk.jar (classes.dex): swap 31 const-string "exynos9611" -> "qcom"
-#     The A51 donor already has Samsung m30s camera support (reading ro.m30s.camera.rear_wide=2),
-#     but gates all 31 call sites on Build.HARDWARE == "exynos9611". M51 reports "qcom".
+# 3b. Patch com.oplus.camera.unit.sdk.jar (classes.dex) for Samsung SM7150 Camera2 capture:
+#     - Swap 31 const-string "exynos9611" -> "qcom" (enables m30s camera mapping & compat paths)
+#     - BaseMode.checkPreviewResult -> return true (don't block shutter when APS preview decision is missing)
+#     - BaseMode.isNeedAPSProcess -> return false (skip missing OnePlus APS)
+#     - BaseMode/PhotoMode mRequestNum -> 1 (avoids captureBurst([]) empty-list IllegalArgumentException)
+#     - PhotoMode/PortraitMode/ProfessionalMode/InnerCameraPictureCallbackAdapter bypass mRequestFormat==256
+#       check so surface_key_picture (JPEG 0x100) attaches and finishExynosJpeg writes the photo to DCIM/Camera
 UNIT_SDK="$ROOTFS/product/framework/com.oplus.camera.unit.sdk.jar"
 if [ -f "$UNIT_SDK" ]; then
   sudo python3 - "$UNIT_SDK" << 'SDKPY'
@@ -893,125 +897,168 @@ import hashlib, os, struct, sys, zipfile, zlib
 jar_path = sys.argv[1]
 tmp_path = jar_path + ".m51tmp"
 
-def patch_dex_str_ref(d: bytearray, old_s: bytes, new_s: bytes) -> int:
+def read_uleb128(d, pos):
+    res = shift = 0
+    while True:
+        b = d[pos]; pos += 1
+        res |= (b & 0x7f) << shift
+        if not (b & 0x80): return res, pos
+        shift += 7
+
+def patch_dex(d: bytearray):
     str_ids_size, str_ids_off = struct.unpack_from("<II", d, 56)
+    type_ids_size, type_ids_off = struct.unpack_from("<II", d, 64)
+    field_ids_size, field_ids_off = struct.unpack_from("<II", d, 80)
+    method_ids_size, method_ids_off = struct.unpack_from("<II", d, 88)
+    class_defs_size, class_defs_off = struct.unpack_from("<II", d, 96)
+
     def read_str(idx):
         off = struct.unpack_from("<I", d, str_ids_off + idx * 4)[0]
-        while d[off] & 0x80:
-            off += 1
+        while d[off] & 0x80: off += 1
         off += 1
-        end = d.index(b"\x00", off)
-        return bytes(d[off:end])
+        return bytes(d[off:d.index(b"\x00", off)])
+
+    def read_type(idx):
+        return read_str(struct.unpack_from("<I", d, type_ids_off + idx * 4)[0])
+
+    def read_field(idx):
+        cidx, tidx, nidx = struct.unpack_from("<HHI", d, field_ids_off + idx * 8)
+        return read_type(cidx), read_str(nidx)
+
+    def read_method(idx):
+        cidx, pidx, nidx = struct.unpack_from("<HHI", d, method_ids_off + idx * 8)
+        return read_type(cidx), read_str(nidx)
+
+    mreq_fidx = mfmt_fidx = kmfc_fidx = None
+    for i in range(field_ids_size):
+        fc, fn = read_field(i)
+        if fc == b"Lcom/oplus/ocs/camera/common/util/CameraRequestTag;" and fn == b"mRequestNum":
+            mreq_fidx = i
+        elif fc == b"Lcom/oplus/ocs/camera/common/util/CameraRequestTag;" and fn == b"mRequestFormat":
+            mfmt_fidx = i
+        elif fc == b"Lcom/oplus/ocs/camera/common/parameter/apsadapter/ApsDecisionParameter;" and fn == b"KEY_PREVIEW_MULTI_FRAME_COUNT":
+            kmfc_fidx = i
 
     old_idx = new_idx = None
     for i in range(str_ids_size):
         s = read_str(i)
-        if s == old_s:
-            old_idx = i
-        elif s == new_s:
-            new_idx = i
-    if old_idx is None:
-        return 0
-    assert new_idx is not None, f"{new_s!r} not in string_ids!"
-    assert old_idx < 65536 and new_idx < 65536, "Need const-string/jumbo!"
+        if s == b"exynos9611": old_idx = i
+        elif s == b"qcom": new_idx = i
+    assert old_idx is not None and new_idx is not None
+    assert mreq_fidx is not None and mfmt_fidx is not None and kmfc_fidx is not None
 
-    def read_uleb128(pos):
-        res = 0
-        shift = 0
-        while True:
-            b = d[pos]
-            pos += 1
-            res |= (b & 0x7f) << shift
-            if not (b & 0x80):
-                return res, pos
-            shift += 7
-
-    class_defs_size, class_defs_off = struct.unpack_from("<II", d, 96)
-    patched = 0
-    seen_code = set()
+    seen = set()
+    str_p = chk_p = aps_p = req_p = fmt_p = fin_p = 0
     for c in range(class_defs_size):
         cd_off = class_defs_off + c * 32
+        cname = read_type(struct.unpack_from("<I", d, cd_off)[0])
         class_data_off = struct.unpack_from("<I", d, cd_off + 24)[0]
-        if class_data_off == 0:
-            continue
+        if not class_data_off: continue
         pos = class_data_off
-        sf, pos = read_uleb128(pos)
-        inf, pos = read_uleb128(pos)
-        dm, pos = read_uleb128(pos)
-        vm, pos = read_uleb128(pos)
+        sf, pos = read_uleb128(d, pos)
+        inf, pos = read_uleb128(d, pos)
+        dm, pos = read_uleb128(d, pos)
+        vm, pos = read_uleb128(d, pos)
         for _ in range(sf + inf):
-            _, pos = read_uleb128(pos)
-            _, pos = read_uleb128(pos)
-        for _ in range(dm + vm):
-            _, pos = read_uleb128(pos)
-            _, pos = read_uleb128(pos)
-            code_off, pos = read_uleb128(pos)
-            if code_off == 0 or code_off in seen_code:
-                continue
-            seen_code.add(code_off)
-            insns_size = struct.unpack_from("<I", d, code_off + 12)[0]
-            insns_start = code_off + 16
-            u = 0
-            while u < insns_size:
-                word = struct.unpack_from("<H", d, insns_start + u * 2)[0]
-                op = word & 0xff
-                if op == 0x1a:  # const-string
-                    sidx = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
-                    if sidx == old_idx:
-                        struct.pack_into("<H", d, insns_start + u * 2 + 2, new_idx)
-                        patched += 1
-                    u += 2
-                elif op == 0x1b:  # const-string/jumbo
-                    sidx = struct.unpack_from("<I", d, insns_start + u * 2 + 2)[0]
-                    if sidx == old_idx:
-                        struct.pack_into("<I", d, insns_start + u * 2 + 2, new_idx)
-                        patched += 1
-                    u += 3
-                elif op == 0x00:
-                    hi = word >> 8
-                    if hi == 0x01:
-                        sz = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
-                        u += sz * 2 + 4
-                    elif hi == 0x02:
-                        sz = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
-                        u += sz * 4 + 2
-                    elif hi == 0x03:
-                        ew = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
-                        sz = struct.unpack_from("<I", d, insns_start + u * 2 + 4)[0]
-                        u += (sz * ew + 1) // 2 + 4
-                    else:
-                        u += 1
-                elif op in (0x01,0x04,0x07,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x1d,0x1e,0x21,0x27,0x28,0x7b,0x7c,0x7d,0x7e,0x7f,0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,0xb0,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf):
-                    u += 1
-                elif op in (0x02,0x05,0x08,0x13,0x15,0x16,0x19,0x1c,0x1f,0x20,0x22,0x23,0x29,0x2d,0x2e,0x2f,0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x4b,0x4c,0x4d,0x4e,0x4f,0x50,0x51,0x52,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x5b,0x5c,0x5d,0x5e,0x5f,0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf,0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,0xe0,0xe1,0xe2):
-                    u += 2
-                elif op in (0x03,0x06,0x09,0x14,0x17,0x24,0x25,0x26,0x2a,0x2b,0x2c,0x6e,0x6f,0x70,0x71,0x72,0x74,0x75,0x76,0x77,0x78,0xfe,0xff):
-                    u += 3
-                elif op in (0xfa,0xfb):
-                    u += 4
-                elif op == 0x18:
-                    u += 5
-                else:
-                    u += 1
+            _, pos = read_uleb128(d, pos); _, pos = read_uleb128(d, pos)
+        for section in (dm, vm):
+            midx = 0
+            for _ in range(section):
+                diff, pos = read_uleb128(d, pos)
+                midx += diff
+                _, pos = read_uleb128(d, pos)
+                code_off, pos = read_uleb128(d, pos)
+                if not code_off or code_off in seen: continue
+                seen.add(code_off)
+                insns_size = struct.unpack_from("<I", d, code_off + 12)[0]
+                insns_start = code_off + 16
+                mc, mn = read_method(midx)
+                if cname == b"Lcom/oplus/ocs/camera/producer/mode/BaseMode;" and mn == b"checkPreviewResult":
+                    d[insns_start : insns_start + insns_size * 2] = b"\x00" * (insns_size * 2)
+                    struct.pack_into("<HH", d, insns_start, 0x1012, 0x000f)
+                    chk_p += 1
+                    continue
+                if cname == b"Lcom/oplus/ocs/camera/producer/mode/BaseMode;" and mn == b"isNeedAPSProcess":
+                    struct.pack_into("<HH", d, insns_start, 0x0012, 0x000f)
+                    aps_p += 1
+                    continue
+                u = 0
+                while u < insns_size:
+                    word = struct.unpack_from("<H", d, insns_start + u * 2)[0]
+                    op = word & 0xff
+                    if op == 0x1a:
+                        if struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0] == old_idx:
+                            struct.pack_into("<H", d, insns_start + u * 2 + 2, new_idx)
+                            str_p += 1
+                        u += 2
+                    elif op == 0x1b:
+                        if struct.unpack_from("<I", d, insns_start + u * 2 + 2)[0] == old_idx:
+                            struct.pack_into("<I", d, insns_start + u * 2 + 2, new_idx)
+                            str_p += 1
+                        u += 3
+                    elif op == 0x52 and cname in (
+                        b"Lcom/oplus/ocs/camera/producer/mode/PhotoMode;",
+                        b"Lcom/oplus/ocs/camera/producer/mode/PortraitMode;",
+                        b"Lcom/oplus/ocs/camera/producer/mode/ProfessionalMode;",
+                        b"Lcom/oplus/ocs/camera/consumer/ConsumerImpl$InnerCameraPictureCallbackAdapter;",
+                    ):
+                        fidx = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
+                        if fidx == mfmt_fidx and u + 4 < insns_size:
+                            for off in (u + 2, u + 4):
+                                if off + 2 <= insns_size and (struct.unpack_from("<H", d, insns_start + off * 2)[0] & 0xff) == 0x33:
+                                    struct.pack_into("<HH", d, insns_start + off * 2, 0x0000, 0x0000)
+                                    if b"InnerCameraPictureCallbackAdapter" in cname:
+                                        fin_p += 1
+                                    else:
+                                        fmt_p += 1
+                                    break
+                        u += 2
+                    elif op == 0x62 and cname in (
+                        b"Lcom/oplus/ocs/camera/producer/mode/PhotoMode;",
+                        b"Lcom/oplus/ocs/camera/producer/mode/BaseMode;",
+                    ):
+                        fidx = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
+                        if fidx == kmfc_fidx and u + 11 < insns_size:
+                            for k in range(u + 2, min(u + 14, insns_size - 1)):
+                                w2 = struct.unpack_from("<H", d, insns_start + k * 2)[0]
+                                if (w2 & 0xff) == 0x59 and struct.unpack_from("<H", d, insns_start + k * 2 + 2)[0] == mreq_fidx:
+                                    w1 = struct.unpack_from("<H", d, insns_start + (k - 1) * 2)[0]
+                                    if (w1 & 0xff) == 0x0a:
+                                        reg = w1 >> 8
+                                        struct.pack_into("<H", d, insns_start + (k - 1) * 2, 0x0012 | (reg << 8) | (1 << 12))
+                                        req_p += 1
+                                    break
+                        u += 2
+                    elif op == 0x00:
+                        hi = word >> 8
+                        if hi == 0x01: u += struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0] * 2 + 4
+                        elif hi == 0x02: u += struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0] * 4 + 2
+                        elif hi == 0x03:
+                            ew = struct.unpack_from("<H", d, insns_start + u * 2 + 2)[0]
+                            sz = struct.unpack_from("<I", d, insns_start + u * 2 + 4)[0]
+                            u += (sz * ew + 1) // 2 + 4
+                        else: u += 1
+                    elif op in (0x01,0x04,0x07,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f,0x10,0x11,0x12,0x1d,0x1e,0x21,0x27,0x28,0x7b,0x7c,0x7d,0x7e,0x7f,0x80,0x81,0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x89,0x8a,0x8b,0x8c,0x8d,0x8e,0x8f,0xb0,0xb1,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xbb,0xbc,0xbd,0xbe,0xbf,0xc0,0xc1,0xc2,0xc3,0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xcb,0xcc,0xcd,0xce,0xcf): u += 1
+                    elif op in (0x02,0x05,0x08,0x13,0x15,0x16,0x19,0x1c,0x1f,0x20,0x22,0x23,0x29,0x2d,0x2e,0x2f,0x30,0x31,0x32,0x33,0x34,0x35,0x36,0x37,0x38,0x39,0x3a,0x3b,0x3c,0x3d,0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x4b,0x4c,0x4d,0x4e,0x4f,0x50,0x51,0x52,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x5b,0x5c,0x5d,0x5e,0x5f,0x60,0x61,0x62,0x63,0x64,0x65,0x66,0x67,0x68,0x69,0x6a,0x6b,0x6c,0x6d,0x90,0x91,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0x9b,0x9c,0x9d,0x9e,0x9f,0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab,0xac,0xad,0xae,0xaf,0xd0,0xd1,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,0xdb,0xdc,0xdd,0xde,0xdf,0xe0,0xe1,0xe2): u += 2
+                    elif op in (0x03,0x06,0x09,0x14,0x17,0x24,0x25,0x26,0x2a,0x2b,0x2c,0x6e,0x6f,0x70,0x71,0x72,0x74,0x75,0x76,0x77,0x78,0xfe,0xff): u += 3
+                    elif op in (0xfa,0xfb): u += 4
+                    elif op == 0x18: u += 5
+                    else: u += 1
 
-    if patched > 0:
-        d[12:32] = hashlib.sha1(d[32:]).digest()
-        struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xffffffff)
-    return patched
+    assert str_p >= 20 and chk_p == 1 and aps_p == 1 and req_p >= 1 and fmt_p >= 2 and fin_p >= 1
+    d[12:32] = hashlib.sha1(d[32:]).digest()
+    struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xffffffff)
+    print(f"    Patched unit_sdk.jar: {str_p} exynos9611->qcom, checkPreviewResult=true, isNeedAPSProcess=false, {req_p} mRequestNum->1, {fmt_p} mode fmt, {fin_p} finishExynosJpeg fmt")
 
-total = 0
 with zipfile.ZipFile(jar_path, "r") as zin, zipfile.ZipFile(tmp_path, "w") as zout:
     for item in zin.infolist():
         data = zin.read(item.filename)
         if item.filename == "classes.dex":
             d = bytearray(data)
-            n = patch_dex_str_ref(d, b"exynos9611", b"qcom")
-            total += n
-            assert n >= 20, f"Expected >=20 exynos9611 refs in unit_sdk.jar, got {n}"
+            patch_dex(d)
             data = bytes(d)
         zout.writestr(item, data)
 os.replace(tmp_path, jar_path)
-print(f"    Patched com.oplus.camera.unit.sdk.jar: {total} exynos9611 -> qcom refs")
 SDKPY
   sudo chown 0:0 "$UNIT_SDK"
   sudo chmod 644 "$UNIT_SDK"
@@ -1019,6 +1066,120 @@ SDKPY
     sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$UNIT_SDK" 2>/dev/null || true
   fi
   sudo rm -f "$ROOTFS/product/framework/oat/arm64/com.oplus.camera.unit.sdk."* 2>/dev/null || true
+fi
+
+# 3c. Patch OplusCamera.apk (classes12.dex) with 16 KB page alignment for stored .so libs:
+#     - BaseMode.K6 -> (p1 != null) (allows shutter click even when decisionResult.mCameraId mismatches)
+#     - PortraitCapMode (yh/r0.Ed) -> return-void (mirrors A51 exynos9611 guard on M51 qcom)
+OCAM_APK="$ROOTFS/system/my_product/app/OplusCamera/OplusCamera.apk"
+if [ -f "$OCAM_APK" ]; then
+  sudo python3 - "$OCAM_APK" << 'OCAMPY'
+import hashlib, os, struct, sys, zipfile, zlib
+
+src_apk = sys.argv[1]
+tmp_apk = src_apk + ".m51tmp"
+
+def read_uleb128(d, pos):
+    res = shift = 0
+    while True:
+        b = d[pos]; pos += 1
+        res |= (b & 0x7f) << shift
+        if not (b & 0x80): return res, pos
+        shift += 7
+
+def patch_classes12(d: bytearray):
+    str_ids_size, str_ids_off = struct.unpack_from("<II", d, 56)
+    type_ids_size, type_ids_off = struct.unpack_from("<II", d, 64)
+    method_ids_size, method_ids_off = struct.unpack_from("<II", d, 88)
+    class_defs_size, class_defs_off = struct.unpack_from("<II", d, 96)
+
+    def read_str(idx):
+        off = struct.unpack_from("<I", d, str_ids_off + idx * 4)[0]
+        while d[off] & 0x80: off += 1
+        off += 1
+        return bytes(d[off:d.index(b"\x00", off)])
+
+    def read_type(idx):
+        return read_str(struct.unpack_from("<I", d, type_ids_off + idx * 4)[0])
+
+    def read_method(idx):
+        cidx, pidx, nidx = struct.unpack_from("<HHI", d, method_ids_off + idx * 8)
+        return read_type(cidx), read_str(nidx)
+
+    patched = []
+    for c in range(class_defs_size):
+        cd_off = class_defs_off + c * 32
+        cname = read_type(struct.unpack_from("<I", d, cd_off)[0])
+        if cname not in (b"Lyh/r0;", b"Lcom/oplus/camera/module/BaseMode;"):
+            continue
+        class_data_off = struct.unpack_from("<I", d, cd_off + 24)[0]
+        if not class_data_off: continue
+        pos = class_data_off
+        sf, pos = read_uleb128(d, pos)
+        inf, pos = read_uleb128(d, pos)
+        dm, pos = read_uleb128(d, pos)
+        vm, pos = read_uleb128(d, pos)
+        for _ in range(sf + inf):
+            _, pos = read_uleb128(d, pos); _, pos = read_uleb128(d, pos)
+        for section in (dm, vm):
+            midx = 0
+            for _ in range(section):
+                diff, pos = read_uleb128(d, pos)
+                midx += diff
+                _, pos = read_uleb128(d, pos)
+                code_off, pos = read_uleb128(d, pos)
+                if not code_off: continue
+                mc, mn = read_method(midx)
+                insns_start = code_off + 16
+                insns_sz = struct.unpack_from("<I", d, code_off + 12)[0]
+                if cname == b"Lyh/r0;" and mn == b"Ed":
+                    d[insns_start : insns_start + insns_sz * 2] = b"\x00" * (insns_sz * 2)
+                    struct.pack_into("<H", d, insns_start, 0x000e)
+                    patched.append("yh/r0.Ed -> return-void")
+                elif cname == b"Lcom/oplus/camera/module/BaseMode;" and mn == b"K6":
+                    regs_sz, ins_sz = struct.unpack_from("<HH", d, code_off)
+                    p1_reg = regs_sz - ins_sz + 1
+                    struct.pack_into("<H", d, code_off + 6, 0)
+                    d[insns_start : insns_start + insns_sz * 2] = b"\x00" * (insns_sz * 2)
+                    struct.pack_into("<HHHHHH", d, insns_start,
+                        0x0012,
+                        0x0039 | (p1_reg << 8), 0x0003,
+                        0x000f,
+                        0x1012,
+                        0x000f,
+                    )
+                    patched.append("BaseMode.K6 -> (p1 != null)")
+
+    assert len(patched) == 2, f"Expected 2 patches in OplusCamera classes12.dex, got {patched}"
+    d[12:32] = hashlib.sha1(d[32:]).digest()
+    struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xffffffff)
+    print("    Patched OplusCamera.apk (classes12.dex):", ", ".join(patched))
+
+with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zout:
+    for item in zin.infolist():
+        data = zin.read(item.filename)
+        if item.filename == "classes12.dex":
+            d = bytearray(data)
+            patch_classes12(d)
+            data = bytes(d)
+        zi = zipfile.ZipInfo(item.filename, date_time=item.date_time)
+        zi.compress_type = item.compress_type
+        zi.external_attr = item.external_attr
+        if item.compress_type == zipfile.ZIP_STORED:
+            align = 16384 if item.filename.endswith(".so") else 4
+            hdr_end = zout.fp.tell() + 30 + len(zi.filename.encode("utf-8"))
+            pad = (align - (hdr_end % align)) % align
+            if pad:
+                zi.extra = b"\x00" * pad
+        zout.writestr(zi, data)
+os.replace(tmp_apk, src_apk)
+OCAMPY
+  sudo chown 0:0 "$OCAM_APK"
+  sudo chmod 644 "$OCAM_APK"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$OCAM_APK" 2>/dev/null || true
+  fi
+  sudo rm -rf "$ROOTFS/system/my_product/app/OplusCamera/oat" 2>/dev/null || true
 fi
 
 # 4a. Remove A51 optical UDFPS fingerprint animation overlays (M51 uses side-mounted capacitive sensor)
