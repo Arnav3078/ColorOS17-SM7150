@@ -43,6 +43,8 @@ echo "==> [1/4] Fetching ColorOS 17 A51 donor zip..."
 if [ -n "$DONOR_URL" ]; then
   if [[ "$DONOR_URL" == *"drive.google.com"* ]]; then
     download_gdrive "$DONOR_URL" "$DONOR_ZIP"
+  elif [[ "$DONOR_URL" == *"gofile.io"* ]]; then
+    python3 "$ROOT_DIR/scripts/download_gofile.py" "$DONOR_URL" "$DONOR_ZIP"
   else
     curl -fSL --retry 3 --retry-delay 5 -o "$DONOR_ZIP" "$DONOR_URL"
   fi
@@ -58,6 +60,8 @@ VERIFY_BASE_SHA=false
 if [ -n "$BASE_URL" ]; then
   if [[ "$BASE_URL" == *"drive.google.com"* ]]; then
     download_gdrive "$BASE_URL" "$BASE_ZIP"
+  elif [[ "$BASE_URL" == *"gofile.io"* ]]; then
+    python3 "$ROOT_DIR/scripts/download_gofile.py" "$BASE_URL" "$BASE_ZIP"
   else
     curl -fSL --retry 3 --retry-delay 5 -o "$BASE_ZIP" "$BASE_URL"
   fi
