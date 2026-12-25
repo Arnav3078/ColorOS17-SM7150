@@ -1172,37 +1172,38 @@ with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zout
             if pad:
                 zi.extra = b"\x00" * pad
         zout.writestr(zi, data)
+# Preserve donor's original APK Sig Block 42 (SignType:oplus_app_sha1 / cert B0A9BBFC...)
+# so clean flashes install OplusCamera.apk AND retain all Oplus signature permissions
+# (re-signing with a new key turns it into SignType:UNKNOWN and crashes on
+# SUBSCRIBE_TO_KEYGUARD_LOCKED_STATE).
+with open(src_apk, "rb") as _df:
+    _donor_bytes = _df.read()
+_deocd = _donor_bytes.rfind(b"PK\x05\x06")
+assert _deocd != -1, "Missing EOCD in donor OplusCamera.apk"
+_dcd_size, _dcd_off = struct.unpack_from("<II", _donor_bytes, _deocd + 12)
+assert _donor_bytes[_dcd_off - 16 : _dcd_off] == b"APK Sig Block 42", "Missing APK Sig Block 42 in donor OplusCamera.apk"
+_dblk_sz = struct.unpack_from("<Q", _donor_bytes, _dcd_off - 24)[0]
+_sig_block = _donor_bytes[_dcd_off - 8 - _dblk_sz : _dcd_off]
+
+with open(tmp_apk, "rb") as _pf:
+    _patched_bytes = bytearray(_pf.read())
+_peocd = _patched_bytes.rfind(b"PK\x05\x06")
+assert _peocd != -1, "Missing EOCD in patched OplusCamera.apk"
+_pcd_size, _pcd_off = struct.unpack_from("<II", _patched_bytes, _peocd + 12)
+if _pcd_off >= 16 and _patched_bytes[_pcd_off - 16 : _pcd_off] == b"APK Sig Block 42":
+    _old_sz = struct.unpack_from("<Q", _patched_bytes, _pcd_off - 24)[0]
+    _old_start = _pcd_off - 8 - _old_sz
+    del _patched_bytes[_old_start : _pcd_off]
+    _pcd_off = _old_start
+    _peocd -= (_old_sz + 8)
+struct.pack_into("<I", _patched_bytes, _peocd + 16, _pcd_off + len(_sig_block))
+with open(tmp_apk, "wb") as _of:
+    _of.write(_patched_bytes[:_pcd_off])
+    _of.write(_sig_block)
+    _of.write(_patched_bytes[_pcd_off:])
+print(f"    Preserved donor APK Sig Block 42 ({len(_sig_block)} bytes, SignType:oplus_app_sha1)")
 os.replace(tmp_apk, src_apk)
 OCAMPY
-  # Re-align and re-sign OplusCamera.apk with APK Signature Scheme v3 so clean flashes
-  # don't drop com.oplus.camera due to missing APK Sig Block 42 (NO_CERTIFICATES).
-  if command -v apksigner >/dev/null 2>&1 && command -v keytool >/dev/null 2>&1; then
-    OCAM_TMP_DIR="$(mktemp -d)"
-    OCAM_KS="$OCAM_TMP_DIR/m51cam.jks"
-    keytool -genkeypair -keystore "$OCAM_KS" -storepass android -keypass android \
-      -alias m51cam -keyalg RSA -keysize 2048 -validity 10000 \
-      -dname "CN=Arnav3078, OU=M51, O=ColorOS17, L=IN, S=IN, C=IN" >/dev/null 2>&1
-    sudo cp -f "$OCAM_APK" "$OCAM_TMP_DIR/unsigned.apk"
-    sudo chown "$(id -u):$(id -g)" "$OCAM_TMP_DIR/unsigned.apk"
-    zip -q -d "$OCAM_TMP_DIR/unsigned.apk" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" "META-INF/MANIFEST.MF" 2>/dev/null || true
-    if command -v zipalign >/dev/null 2>&1; then
-      zipalign -f -p 16384 "$OCAM_TMP_DIR/unsigned.apk" "$OCAM_TMP_DIR/aligned.apk" 2>/dev/null || \
-        zipalign -f -p 4 "$OCAM_TMP_DIR/unsigned.apk" "$OCAM_TMP_DIR/aligned.apk"
-    else
-      cp -f "$OCAM_TMP_DIR/unsigned.apk" "$OCAM_TMP_DIR/aligned.apk"
-    fi
-    apksigner sign \
-      --ks "$OCAM_KS" --ks-pass pass:android --key-pass pass:android --ks-key-alias m51cam \
-      --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
-      --out "$OCAM_TMP_DIR/signed.apk" \
-      "$OCAM_TMP_DIR/aligned.apk"
-    apksigner verify "$OCAM_TMP_DIR/signed.apk"
-    sudo cp -f "$OCAM_TMP_DIR/signed.apk" "$OCAM_APK"
-    rm -rf "$OCAM_TMP_DIR"
-    echo "    Zipaligned and re-signed OplusCamera.apk (apksigner verify OK)"
-  else
-    echo "    WARN: apksigner/keytool missing; OplusCamera.apk left unsigned!" >&2
-  fi
   sudo chown 0:0 "$OCAM_APK"
   sudo chmod 644 "$OCAM_APK"
   if command -v setfattr >/dev/null 2>&1; then
