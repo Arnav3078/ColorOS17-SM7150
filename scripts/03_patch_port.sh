@@ -1174,6 +1174,35 @@ with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zout
         zout.writestr(zi, data)
 os.replace(tmp_apk, src_apk)
 OCAMPY
+  # Re-align and re-sign OplusCamera.apk with APK Signature Scheme v3 so clean flashes
+  # don't drop com.oplus.camera due to missing APK Sig Block 42 (NO_CERTIFICATES).
+  if command -v apksigner >/dev/null 2>&1 && command -v keytool >/dev/null 2>&1; then
+    OCAM_TMP_DIR="$(mktemp -d)"
+    OCAM_KS="$OCAM_TMP_DIR/m51cam.jks"
+    keytool -genkeypair -keystore "$OCAM_KS" -storepass android -keypass android \
+      -alias m51cam -keyalg RSA -keysize 2048 -validity 10000 \
+      -dname "CN=Arnav3078, OU=M51, O=ColorOS17, L=IN, S=IN, C=IN" >/dev/null 2>&1
+    sudo cp -f "$OCAM_APK" "$OCAM_TMP_DIR/unsigned.apk"
+    sudo chown "$(id -u):$(id -g)" "$OCAM_TMP_DIR/unsigned.apk"
+    zip -q -d "$OCAM_TMP_DIR/unsigned.apk" "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/*.EC" "META-INF/MANIFEST.MF" 2>/dev/null || true
+    if command -v zipalign >/dev/null 2>&1; then
+      zipalign -f -p 16384 "$OCAM_TMP_DIR/unsigned.apk" "$OCAM_TMP_DIR/aligned.apk" 2>/dev/null || \
+        zipalign -f -p 4 "$OCAM_TMP_DIR/unsigned.apk" "$OCAM_TMP_DIR/aligned.apk"
+    else
+      cp -f "$OCAM_TMP_DIR/unsigned.apk" "$OCAM_TMP_DIR/aligned.apk"
+    fi
+    apksigner sign \
+      --ks "$OCAM_KS" --ks-pass pass:android --key-pass pass:android --ks-key-alias m51cam \
+      --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true \
+      --out "$OCAM_TMP_DIR/signed.apk" \
+      "$OCAM_TMP_DIR/aligned.apk"
+    apksigner verify "$OCAM_TMP_DIR/signed.apk"
+    sudo cp -f "$OCAM_TMP_DIR/signed.apk" "$OCAM_APK"
+    rm -rf "$OCAM_TMP_DIR"
+    echo "    Zipaligned and re-signed OplusCamera.apk (apksigner verify OK)"
+  else
+    echo "    WARN: apksigner/keytool missing; OplusCamera.apk left unsigned!" >&2
+  fi
   sudo chown 0:0 "$OCAM_APK"
   sudo chmod 644 "$OCAM_APK"
   if command -v setfattr >/dev/null 2>&1; then
