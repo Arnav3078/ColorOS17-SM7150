@@ -815,6 +815,35 @@ M51DEF
   echo "    Added one-time launcher drawer mode default (launcher_mode=1) to s10p_defaults.sh"
 fi
 
+# 1b. Guard against OplusBootReg WelcomePage re-launching on every reboot after setup completes
+#     (inserted before `[ -f "$M" ] && exit 0` so it runs on subsequent boots too).
+if [ -f "$DEFAULTS_SH" ] && ! sudo grep -q "m51_bootreg_done.flag" "$DEFAULTS_SH"; then
+  sudo python3 - "$DEFAULTS_SH" << 'BRPY'
+import sys
+path = sys.argv[1]
+txt = open(path, "r", encoding="utf-8").read()
+marker = '[ -f "$M" ] && exit 0'
+guard = """# ColorOS 17 M51: once setup is complete, ensure OplusBootReg WelcomePage stays disabled
+# so a native crash or incomplete flag cannot relaunch setup on every reboot.
+M51BR=/data/misc/m51_bootreg_done.flag
+if [ ! -f "$M51BR" ] && [ "$(/system/bin/settings get secure user_setup_complete 2>/dev/null)" = "1" ]; then
+  /system/bin/settings put global device_provisioned 1 2>/dev/null || true
+  /system/bin/settings put secure oppo_user_setup_complete 1 2>/dev/null || true
+  /system/bin/settings put secure boot_reg_ota 0 2>/dev/null || true
+  /system/bin/pm disable com.coloros.bootreg/.activity.WelcomePage 2>/dev/null || true
+  touch "$M51BR"
+  log -t s10p_defaults "m51_bootreg_done: disabled WelcomePage after setup completion"
+fi
+"""
+if marker in txt:
+    txt = txt.replace(marker, guard + marker, 1)
+else:
+    txt += "\n" + guard
+open(path, "w", encoding="utf-8", newline="\n").write(txt)
+BRPY
+  echo "    Added post-setup OplusBootReg WelcomePage guard to s10p_defaults.sh"
+fi
+
 # 2. Replace 25 KB CN01 GooglePlayServicesUpdater stub with real ARM64 Google Play Store (Phonesky.apk)
 PHONESKY_SRC="${DL_DIR:-$ROOT_DIR/downloads}/Phonesky.apk"
 if [ -f "$PHONESKY_SRC" ]; then
